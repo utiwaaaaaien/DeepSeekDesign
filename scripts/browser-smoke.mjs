@@ -791,6 +791,16 @@ function closeServer(server) {
 function launchChrome(profileDir) {
   const args = [
     '--headless=new',
+    // Headless test runs load no untrusted page and may execute inside a
+    // sandboxed CI container where Chrome's own setuid sandbox and crashpad
+    // reporter cannot start (SIGTRAP / CDP socket closes); disable both so the
+    // DevTools harness stays attached.
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-crash-reporter',
+    '--disable-breakpad',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
     '--remote-debugging-port=0',
     '--remote-debugging-address=127.0.0.1',
     '--remote-allow-origins=*',

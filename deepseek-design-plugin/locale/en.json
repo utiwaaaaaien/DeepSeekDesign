@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "DeepSeekDesign 1.0.0",
-    "description": "Generate Canvas animations in a Harness conversation, edit media on a timeline, and export video."
+    "title": "DeepSeek Design 1.1.0",
+    "description": "DeepSeek Design 1.1.0 — a code-animation workbench: generate Canvas animations in the native Harness conversation, import media, edit a timeline and export finished video. New in this release: light and dark themes that follow the Harness appearance (light, dark or system), and timeline editing from the conversation itself (move, trim, split, delete and duplicate clips, with one tool call as one undo step). Projects are managed per workspace with minute backups and safe restore."
   }
 }

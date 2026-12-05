@@ -25,6 +25,7 @@ function loadClient(options = {}) {
       clipEnd, overlaps, findFreeStart, insertionIndexFor, workspaceNameFromPath,
       validateAnimationToolArgs, restoreProject, serializeProject, createEmptyState, hasContent,
       sanitizeProjectIndex, renderAnimationVideo, chooseRecorderMime, animationFrameRate,
+      missingTimelineMediaClips, missingTimelineVideoClips, hasVideo,
     };
     globalThis.__AUDIO_RUNTIME = () => audioRuntime;
     globalThis.__DICTIONARIES = () => ({ zh, en });
@@ -39,7 +40,10 @@ function loadClient(options = {}) {
     };
     // @@STORE_END`);
   source = source.replace('    // @@UI_END', `
-    globalThis.__UI = { ModelMenu, ExportVideoToolRow, TimelineVideoLayer, createRunSequence };
+    globalThis.__UI = {
+      ExportVideoToolRow, TimelineVideoLayer, createRunSequence,
+      exportJobFor, setExportJob, EXPORT_JOB_LIMIT,
+    };
     // @@UI_END`);
 
   const storage = options.storage ?? new Map();
@@ -48,7 +52,11 @@ function loadClient(options = {}) {
   const timers = new Set();
   let intervalHandlers = [];
   let moduleRecord = null;
-  let resolveGenerate = null;
+  const sessionMedia = (options.sessionMedia ?? []).map((item) => ({ ...item }));
+  const sessionMediaRequests = [];
+  const mediaDownloads = [];
+  const mediaAttempts = new Map();
+  const mediaServer = { failures: options.mediaFailures ?? 0, attempts: mediaAttempts };
   const fakeFetch = async (url, options) => {
     if (typeof url === 'string' && url.startsWith('data:')) {
       const comma = url.indexOf(',');
@@ -67,68 +75,32 @@ function loadClient(options = {}) {
         blob: async () => new Blob([bytes], { type: metadata.split(';')[0] || 'application/octet-stream' }),
       };
     }
+    if (typeof url === 'string' && url.startsWith('/deepseek-design/session-media')) {
+      sessionMediaRequests.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ filtered: true, version: 1, items: sessionMedia.map((item) => ({ ...item })), nextOffset: null }),
+      };
+    }
+    if (typeof url === 'string' && url.startsWith('/deepseek-design/session-object')) {
+      const attachmentId = new URL(url, 'http://localhost').searchParams.get('attachmentId') ?? '';
+      mediaDownloads.push(attachmentId);
+      mediaAttempts.set(attachmentId, (mediaAttempts.get(attachmentId) ?? 0) + 1);
+      if (mediaServer.failures > 0) {
+        mediaServer.failures -= 1;
+        return { ok: false, status: 500, json: async () => ({ error: { message: 'media unavailable' } }) };
+      }
+      const item = sessionMedia.find((entry) => entry.attachmentId === attachmentId);
+      const bytes = Math.max(1, Math.min(4096, Number(item?.bytes) || 64));
+      return {
+        ok: true,
+        status: 200,
+        blob: async () => new Blob([new Uint8Array(bytes)], { type: item?.mediaType || 'video/webm' }),
+      };
+    }
     const body = JSON.parse(options.body);
     requests.push({ url, body });
-    if (body.action === 'models') {
-      return {
-        ok: true,
-        json: async () => ({
-          models: [
-            {
-              provider: 'deepseek-official',
-              providerName: 'DeepSeek',
-              id: 'deepseek-flash',
-              name: 'DeepSeek-V4.1-Flash',
-              reasoning: {
-                efforts: [
-                  { id: 'off', name: 'Off' },
-                  { id: 'low', name: 'Low' },
-                  { id: 'high', name: 'High' },
-                  { id: 'max', name: 'Max' },
-                ],
-                defaultEffort: 'high',
-              },
-            },
-            {
-              provider: 'deepseek-account',
-              providerName: 'DeepSeek Account',
-              id: 'deepseek-v4-pro',
-              name: 'DeepSeek-V4-Pro',
-              reasoning: {
-                efforts: [
-                  { id: 'low', name: 'Low' },
-                  { id: 'high', name: 'High' },
-                ],
-                defaultEffort: 'low',
-              },
-            },
-          ],
-          default: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'max' },
-        }),
-      };
-    }
-    if (body.action === 'skills') {
-      return {
-        ok: true,
-        json: async () => ({ skills: [{ name: 'visible-skill', description: 'Visible', source: 'custom' }] }),
-      };
-    }
-    if (body.action === 'generate') {
-      return new Promise((resolve) => {
-        resolveGenerate = () => resolve({
-          ok: true,
-          json: async () => ({
-            reply: 'late response',
-            notes: [],
-            spec: {
-              title: 'Late',
-              palette: ['#111111', '#222222', '#333333', '#444444'],
-              scenes: [{ type: 'orbit', duration: 3, intensity: 0.5 }],
-            },
-          }),
-        });
-      });
-    }
     return { ok: false, status: 500, json: async () => ({ error: { message: 'unexpected request' } }) };
   };
   const window = {
@@ -176,6 +148,7 @@ function loadClient(options = {}) {
     URL: { createObjectURL: () => 'blob:test', revokeObjectURL() {} },
     AbortController,
     Blob,
+    File,
     JSON,
     Date,
     Math,
@@ -245,6 +218,10 @@ function loadClient(options = {}) {
     store,
     requests,
     storage,
+    sessionMedia,
+    sessionMediaRequests,
+    mediaDownloads,
+    mediaServer,
     sessionsState,
     sessionsList,
     // Deliver a session-list change (e.g. a Workspace cwd that resolved late)
@@ -253,7 +230,7 @@ function loadClient(options = {}) {
       for (const listener of [...sessionListeners]) listener();
     },
     sessionListenerCount: () => sessionListeners.size,
-    resolveGenerate: () => resolveGenerate?.(),
+
     // Test-only timer probes: run every armed interval with this delay once
     // (simulates a minute passing) without real timers.
     runIntervals: (ms) => {
@@ -461,101 +438,63 @@ test('Client supports video asset clips, multi-selection deletion, and safe asse
   store.dispose();
 });
 
-test('Client model and Skill refresh requests include force:true', async () => {
-  const { store, requests } = loadClient();
-  await store.loadModels(true);
-  await store.loadSkills(true);
-  assert.equal(requests.length, 2);
-  assert.deepEqual(requests[0].body, { action: 'models', force: true });
-  assert.deepEqual(requests[1].body, { action: 'skills', force: true });
-  assert.equal(store.getSnapshot().models.status, 'ready');
-  assert.equal(store.getSnapshot().skills.status, 'ready');
+test('the removed chat/model bridge is gone from the shipped client and the store', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  for (const symbol of [
+    'bridgeRequest', 'loadModels', 'loadSkills', 'selectModel', 'selectReasoningEffort',
+    'toggleSkill', 'sendPrompt', 'stopGeneration', 'useLocalSketchForMessage',
+    'function ModelMenu', "action: 'models'", "action: 'skills'", "action: 'generate'",
+  ]) {
+    assert.equal(source.includes(symbol), false, symbol + ' must be deleted with BUG-04');
+  }
+  // The live timeline bridge keeps the shared API path and the Host tool name.
+  assert.match(source, /const API_PATH = '\/deepseek-design\/api';/);
+  assert.match(source, /const TIMELINE_TOOL_NAME = 'deepseek_design_edit_timeline';/);
+  assert.match(source, /x-dsh-design-bridge/);
+
+  const { store } = loadClient();
+  for (const member of [
+    'loadModels', 'loadSkills', 'selectModel', 'selectReasoningEffort', 'toggleSkill',
+    'sendPrompt', 'stopGeneration', 'useLocalSketchForMessage',
+  ]) {
+    assert.equal(typeof store[member], 'undefined', member + ' must not be exposed on the store');
+  }
+  const state = store.getSnapshot();
+  assert.equal(state.models, undefined, 'model catalog state is removed');
+  assert.equal(state.skills, undefined, 'skill catalog state is removed');
+  assert.equal(state.preferences, undefined, 'model/skill preference state is removed');
+  assert.deepEqual(Object.keys(state.chat), ['messages'], 'legacy chat messages stay readable');
   store.dispose();
 });
 
-test('Client mirrors Harness default effort and persists model reasoning changes', async () => {
-  const { store, requests, resolveGenerate } = loadClient();
-  await store.loadModels(true);
-  let state = store.getSnapshot();
-  assert.equal(state.preferences.model.provider, 'deepseek-official');
-  assert.equal(state.preferences.model.reasoningEffort, 'max', 'the loaded Harness default effort wins on first use');
-  assert.equal(state.models.items[0].description, undefined, 'model notes must not enter the picker state');
-  assert.equal(state.models.items[0].reasoning.efforts.map((effort) => effort.id).join(','), 'off,low,high,max');
-
-  const pro = state.models.items.find((item) => item.id === 'deepseek-v4-pro');
-  store.selectModel(pro);
-  state = store.getSnapshot();
-  assert.equal(state.preferences.model.model, 'deepseek-v4-pro');
-  assert.equal(state.preferences.model.reasoningEffort, 'low', 'a new model starts at its own default effort');
-  assert.equal(store.selectReasoningEffort('high'), true);
-  assert.equal(store.getSnapshot().preferences.model.reasoningEffort, 'high');
-
-  const pending = store.sendPrompt('hi', 'en');
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  const generate = requests.find((request) => request.body.action === 'generate');
-  assert.equal(generate.body.model.reasoningEffort, 'high');
-  resolveGenerate();
-  await pending;
-  store.dispose();
+test('legacy chat messages restore and serialize while removed model preferences are ignored', () => {
+  const { core } = loadClient();
+  const restored = core.restoreProject({
+    version: 1,
+    project: { name: 'Legacy', aspect: '16:9' },
+    chat: {
+      messages: [
+        { id: 'm1', role: 'user', text: 'old note', at: 1 },
+        { id: 'm2', role: 'assistant', text: 'answer', notes: ['n'], at: 2 },
+      ],
+    },
+    preferences: { model: { provider: 'p', model: 'm' }, skills: ['a', 'b'] },
+  }, { allowEmpty: true });
+  assert.ok(restored);
+  assert.equal(restored.chat.messages.length, 2);
+  assert.equal(restored.chat.messages[0].text, 'old note');
+  assert.equal(restored.preferences, undefined, 'the removed preference state is not restored');
+  const serialized = core.serializeProject(restored);
+  assert.equal(serialized.chat.messages.length, 2, 'legacy chat messages keep round-tripping');
+  assert.equal('preferences' in serialized, false, 'dead preference fields are no longer written');
 });
 
-test('Client ModelMenu renders model names and the reasoning control only', () => {
+test('the removed ModelMenu component is no longer exposed to the UI seam', () => {
   const { sandbox } = loadClient();
-  const reasoning = {
-    efforts: [
-      { id: 'off', name: 'Off' },
-      { id: 'low', name: 'Low' },
-      { id: 'high', name: 'High' },
-      { id: 'max', name: 'Max' },
-    ],
-    defaultEffort: 'max',
-  };
-  const item = {
-    provider: 'deepseek-official',
-    providerName: 'DeepSeek',
-    id: 'deepseek-flash',
-    name: 'DeepSeek-V4.1-Flash',
-    description: 'SHOULD_NOT_RENDER',
-    reasoning,
-  };
-  const state = {
-    models: {
-      status: 'ready',
-      items: [item],
-      default: { ...item, reasoningEffort: 'max' },
-      error: '',
-    },
-    preferences: {
-      model: {
-        provider: item.provider,
-        model: item.id,
-        providerName: item.providerName,
-        modelName: item.name,
-        reasoningEffort: 'max',
-      },
-      skills: [],
-    },
-  };
-  const tree = sandbox.__UI.ModelMenu({
-    t: (key) => key,
-    state,
-    onSelect() {},
-    onSelectEffort() {},
-    onClose() {},
-    onRetry() {},
-    returnFocusRef: { current: null },
-  });
-  const flatten = (node) => {
-    if (node === null || node === undefined || typeof node === 'boolean') return [];
-    if (typeof node === 'string' || typeof node === 'number') return [String(node)];
-    if (Array.isArray(node)) return node.flatMap(flatten);
-    return flatten(node.children);
-  };
-  const text = flatten(tree).join(' ');
-  assert.match(text, /DeepSeek-V4\.1-Flash/);
-  assert.match(text, /model\.reasoning/);
-  assert.match(text, /Max/);
-  assert.doesNotMatch(text, /SHOULD_NOT_RENDER/);
+  assert.equal(sandbox.__UI.ModelMenu, undefined);
+  assert.equal(typeof sandbox.__UI.ExportVideoToolRow, 'function');
+  assert.equal(typeof sandbox.__UI.TimelineVideoLayer, 'function');
+  assert.equal(typeof sandbox.__UI.exportJobFor, 'function');
 });
 
 test('Export tool view renders a compact native card without model-chat chrome', () => {
@@ -579,49 +518,37 @@ test('Export tool view renders a compact native card without model-chat chrome',
   assert.doesNotMatch(text, /chat\./);
 });
 
-test('An import during a generation leaves only the imported chat', async () => {
-  const { store, resolveGenerate } = loadClient();
-  await store.loadModels(true);
-  const pending = store.sendPrompt('hi', 'en');
-  await new Promise((resolve) => setTimeout(resolve, 0));
+test('importing a project keeps only the imported legacy chat', async () => {
+  const { store } = loadClient();
+  store.setProjectName('Before import');
   await store.importProjectFile({
     version: 1,
     project: { name: 'Imported', aspect: '3:4' },
     chat: { messages: [{ id: 'm1', role: 'user', text: 'imported' }] },
   }, 'en');
-  resolveGenerate();
-  await pending;
   const state = store.getSnapshot();
   assert.equal(state.project.name, 'Imported');
   assert.equal(state.chat.messages.length, 1);
   assert.equal(state.chat.messages[0].text, 'imported');
-  assert.equal(state.chat.busy, false);
   store.dispose();
 });
 
-test('reasoning effort and restored settings survive catalog reloads', async () => {
+test('importing a legacy document keeps chat messages and ignores removed model preferences', async () => {
   const { store } = loadClient();
   await store.importProjectFile({
     version: 1,
-    project: { name: 'Settings', aspect: '3:4' },
+    project: { name: 'Legacy import', aspect: '3:4' },
+    chat: { messages: [{ id: 'm1', role: 'user', text: 'kept' }] },
     preferences: {
       model: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
       skills: ['a', 'a', 'b', 'c'],
     },
   }, 'en');
-  await store.loadModels(true);
-  assert.equal(store.getSnapshot().preferences.model.reasoningEffort, 'high');
-  assert.equal(store.getSnapshot().preferences.skills.join(','), 'a,b');
-  await store.importProjectFile({
-    version: 1,
-    project: { name: 'Settings', aspect: '3:4' },
-    preferences: {
-      model: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'bogus' },
-      skills: ['a'],
-    },
-  }, 'en');
-  await store.loadModels(true);
-  assert.equal(store.getSnapshot().preferences.model.reasoningEffort, 'high', 'an unsupported restored effort falls back to the model default');
+  const state = store.getSnapshot();
+  assert.equal(state.chat.messages.length, 1);
+  assert.equal(state.chat.messages[0].text, 'kept');
+  assert.equal(state.preferences, undefined);
+  assert.equal(state.models, undefined);
   store.dispose();
 });
 
@@ -1508,8 +1435,6 @@ test('serializeProject caps history and round-trips through restoreProject', asy
   state.chat.messages = Array.from({ length: 510 }, (_, index) => ({
     id: 'm' + index, role: 'user', text: 't' + index, at: index,
   }));
-  state.preferences.model = { provider: 'p', model: 'm', providerName: 'P', modelName: 'M', reasoningEffort: 'high' };
-  state.preferences.skills = ['a', 'b'];
 
   const document = core.serializeProject(state);
   assert.equal(document.version, 1);
@@ -1527,8 +1452,7 @@ test('serializeProject caps history and round-trips through restoreProject', asy
   assert.equal(document.generations.length, 1);
   assert.equal(document.timeline.video.length, 1);
   assert.equal(document.timeline.video[0].assetId, 'a1');
-  assert.equal(document.preferences.model.reasoningEffort, 'high');
-  assert.deepEqual([...document.preferences.skills], ['a', 'b']);
+  assert.equal('preferences' in document, false, 'removed model/skill preferences are not serialized');
 
   const restored = core.restoreProject(document, { allowEmpty: true });
   assert.ok(restored !== null, 'a serialized document must always restore');
@@ -1538,7 +1462,7 @@ test('serializeProject caps history and round-trips through restoreProject', asy
   assert.equal(restored.generations.length, 1);
   assert.equal(restored.timeline.video.length, 1);
   assert.equal(restored.chat.messages.length, 500);
-  assert.equal(restored.preferences.skills.join(','), 'a,b');
+  assert.equal(restored.preferences, undefined);
 });
 
 test('project index sanitizer accepts only well-formed scoped entries', () => {
@@ -3341,4 +3265,686 @@ test('Placement is no longer clamped to 24 hours on 7-day timelines (CC-3, V1.0.
   assert.ok(start > 24 * 3600 + 10, 'a free 25 h+ position is preserved, got ' + start);
   const placed = core.placeMovedClip(clips, 'a', 26 * 3600, 26 * 3600);
   assert.equal(placed[0].start, 26 * 3600);
+});
+
+// ---------------------------------------------------------------------------
+// V1.1 — conversation timeline bridge and batch timeline edits.
+// ---------------------------------------------------------------------------
+
+function waitForClientCondition(predicate, label, timeoutMs = 2500) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const tick = () => {
+      let value;
+      try {
+        value = predicate();
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      if (value) {
+        resolve(value);
+        return;
+      }
+      if (Date.now() > deadline) {
+        reject(new Error(label + ' timed out'));
+        return;
+      }
+      setTimeout(tick, 10);
+    };
+    tick();
+  });
+}
+
+test('conversation timeline batch edits apply atomically as a single undo step', async () => {
+  const { store } = loadClient();
+  await store.importProjectFile({
+    version: 1,
+    project: { name: 'Batch', aspect: '16:9' },
+    assets: [
+      { id: 'b1', name: 'one.mp4', kind: 'video', duration: 4, width: 1280, height: 720, blobId: null, createdAt: 1 },
+      { id: 'b2', name: 'two.mp4', kind: 'video', duration: 3, width: 1280, height: 720, blobId: null, createdAt: 2 },
+    ],
+    timeline: { video: [], audio: [], music: [] },
+  }, 'en');
+  assert.equal(store.addAssetToTimeline('b1', 'video', 0, 'en').kind, 'video');
+  assert.equal(store.addAssetToTimeline('b2', 'video', 0, 'en').kind, 'video');
+  let state = store.getSnapshot();
+  assert.deepEqual([...state.timeline.video.map((clip) => clip.start)], [0, 4]);
+  const first = state.timeline.video[0];
+  const second = state.timeline.video[1];
+  const revision = store.getTimelineRevision();
+
+  const result = store.applyTimelineOperations([
+    { kind: 'move', clipId: first.id, start: 10 },
+    { kind: 'trim', clipId: second.id, edge: 'end', time: 5.5 },
+    { kind: 'split', clipId: second.id, at: 4.75 },
+    { kind: 'duplicate', clipId: first.id, start: 20 },
+    { kind: 'select', clipIds: [first.id] },
+  ]);
+  assert.equal(result.ok, true);
+  assert.equal(result.revision, revision + 1);
+  assert.match(result.message, /Timeline revision/);
+  assert.equal(result.receipts.length, 5);
+  state = store.getSnapshot();
+  assert.equal(store.getTimelineRevision(), revision + 1);
+  const byStart = (value) => state.timeline.video.find((clip) => Math.abs(clip.start - value) < 0.001);
+  assert.ok(byStart(10), 'the moved clip is at 10s');
+  assert.ok(byStart(20), 'the duplicated clip is at 20s');
+  assert.ok(byStart(4.75), 'the split right part starts at 4.75s');
+  assert.equal(state.timeline.video.filter((clip) => clip.start === 4).length, 1);
+  assert.deepEqual([...state.selectedClips].map((ref) => ref.id), [first.id]);
+
+  // A batch is exactly one undo step.
+  assert.equal(store.undo(), true);
+  state = store.getSnapshot();
+  assert.deepEqual([...state.timeline.video.map((clip) => clip.start)], [0, 4]);
+  assert.equal(store.getTimelineRevision(), revision + 2, 'undo also advances the published revision');
+
+  // A failing operation aborts the whole batch and changes nothing.
+  const before = JSON.stringify(store.getSnapshot().timeline);
+  const invalid = store.applyTimelineOperations([
+    { kind: 'move', clipId: first.id, start: 30 },
+    { kind: 'split', clipId: 'ghost', at: 1 },
+  ]);
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error, /not on the timeline/);
+  assert.equal(JSON.stringify(store.getSnapshot().timeline), before);
+  assert.equal(store.applyTimelineOperations([]).ok, false);
+  assert.match(store.applyTimelineOperations([{ kind: 'move', clipId: first.id, start: 0 }]).error, /already at/);
+  assert.equal(store.applyTimelineOperations([{ kind: 'delete', clipIds: [] }]).ok, false);
+  store.dispose();
+});
+
+test('trimClip rejects a result beyond the 7-day timeline limit (V1.1 regression)', async () => {
+  const { core, store } = loadClient();
+  await store.importProjectFile({
+    version: 1,
+    project: { name: 'Edge', aspect: '16:9' },
+    assets: [{ id: 'edge-asset', name: 'edge.mp4', kind: 'video', duration: 1, width: 1280, height: 720, blobId: null, createdAt: 1 }],
+    timeline: {
+      video: [{
+        id: 'edge-clip', kind: 'asset', track: 'video', name: 'edge.mp4', start: 604799, duration: 1,
+        sourceIn: 0, sourceDuration: 1, assetId: 'edge-asset',
+      }],
+      audio: [],
+      music: [],
+    },
+  }, 'en');
+  const clip = store.getSnapshot().timeline.video.find((item) => item.id === 'edge-clip');
+  assert.ok(clip, 'the edge clip is restored');
+  assert.equal(604800, 7 * 24 * 60 * 60);
+  assert.equal(store.trimClip(clip.id, 'video', { start: 604799.5, sourceIn: 0, duration: 1 }), false,
+    'a trim may not push the clip past the 7-day limit');
+  assert.equal(store.getSnapshot().timeline.video.find((item) => item.id === 'edge-clip').start, 604799);
+  store.dispose();
+});
+
+test('conversation timeline bridge publishes the project and applies a queued command', async () => {
+  const received = [];
+  let commandIssued = false;
+  let clipId = null;
+  const fetchStub = async (url, init) => {
+    const body = JSON.parse(init.body);
+    received.push({ url, body, headers: init.headers });
+    if (body.kind === 'timeline/sync') {
+      const commands = [];
+      if (!commandIssued && typeof body.revision === 'number' && clipId !== null && body.timeline?.video?.length === 1) {
+        commandIssued = true;
+        commands.push({
+          id: 'cmd-test-1',
+          action: 'edit',
+          expectedRevision: body.revision,
+          expectedProjectId: body.projectId,
+          operations: [{ kind: 'move', clipId, start: 2 }],
+        });
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, v: 1, commands }) };
+    }
+    if (body.kind === 'timeline/ack') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, v: 1 }) };
+    }
+    return { ok: false, status: 404, json: async () => ({ ok: false }) };
+  };
+  const client = loadClient({
+    globals: {
+      document: { createElement: () => ({}), addEventListener() {}, removeEventListener() {}, body: {} },
+      fetch: fetchStub,
+    },
+  });
+  await client.store.importProjectFile({
+    version: 1,
+    project: { name: 'Bridge', aspect: '16:9' },
+    assets: [{ id: 'vb', name: 'clip.mp4', kind: 'video', duration: 3, width: 1280, height: 720, blobId: null, createdAt: 1 }],
+    timeline: { video: [], audio: [], music: [] },
+  }, 'en');
+  assert.equal(client.store.addAssetToTimeline('vb', 'video', 0, 'en').kind, 'video');
+  clipId = client.store.getSnapshot().timeline.video[0].id;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  client.store.setActiveSession('s1');
+  const ackEntry = await waitForClientCondition(
+    () => received.find((entry) => entry.body.kind === 'timeline/ack'),
+    'bridge ack',
+  );
+  const syncEntry = received.find((entry) => entry.body.kind === 'timeline/sync'
+    && entry.body.timeline !== undefined
+    && entry.body.timeline.video.length === 1);
+  assert.ok(syncEntry, 'the bridge publishes a full project snapshot');
+  assert.equal(syncEntry.url, '/deepseek-design/api');
+  assert.equal(syncEntry.headers['x-dsh-design-bridge'], '1');
+  assert.equal(syncEntry.body.v, 1);
+  assert.equal(syncEntry.body.sessionId, 's1');
+  assert.equal(syncEntry.body.projectName, 'Bridge');
+  assert.equal(syncEntry.body.aspect, '16:9');
+  assert.equal(syncEntry.body.timeline.video[0].start, 0);
+  assert.equal(ackEntry.body.ok, true);
+  assert.equal(ackEntry.body.commandId, 'cmd-test-1');
+  assert.match(ackEntry.body.message, /Moved/);
+  assert.equal(ackEntry.body.timeline.video[0].start, 2);
+  assert.equal(ackEntry.body.revision, syncEntry.body.revision + 1);
+  assert.equal(client.store.getSnapshot().timeline.video[0].start, 2);
+  client.store.dispose();
+});
+
+test('conversation timeline bridge rejects a command built on a stale revision', async () => {
+  const received = [];
+  let commandIssued = false;
+  const fetchStub = async (url, init) => {
+    const body = JSON.parse(init.body);
+    received.push({ url, body });
+    if (body.kind === 'timeline/sync') {
+      const commands = [];
+      if (!commandIssued && typeof body.revision === 'number' && body.timeline?.video?.length === 1) {
+        commandIssued = true;
+        commands.push({
+          id: 'cmd-stale-1',
+          action: 'undo',
+          expectedRevision: body.revision - 1,
+          expectedProjectId: body.projectId,
+        });
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, v: 1, commands }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, v: 1 }) };
+  };
+  const client = loadClient({
+    globals: {
+      document: { createElement: () => ({}), addEventListener() {}, removeEventListener() {}, body: {} },
+      fetch: fetchStub,
+    },
+  });
+  await client.store.importProjectFile({
+    version: 1,
+    project: { name: 'Stale', aspect: '16:9' },
+    assets: [{ id: 'vs', name: 'clip.mp4', kind: 'video', duration: 2, width: 1280, height: 720, blobId: null, createdAt: 1 }],
+    timeline: { video: [], audio: [], music: [] },
+  }, 'en');
+  client.store.addAssetToTimeline('vs', 'video', 0, 'en');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  client.store.setActiveSession('s1');
+  const ack = await waitForClientCondition(
+    () => received.find((entry) => entry.body.kind === 'timeline/ack'),
+    'stale ack',
+  );
+  assert.equal(ack.body.ok, false);
+  assert.match(ack.body.error, /stale/);
+  assert.equal(client.store.getSnapshot().timeline.video.length, 1, 'the stale command did not change the timeline');
+  client.store.dispose();
+});
+
+test('conversation timeline bridge stays off outside a real document', async () => {
+  const calls = [];
+  const fetchStub = async (url, init) => {
+    calls.push({ url, body: init?.body });
+    return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
+  };
+  const client = loadClient({ globals: { fetch: fetchStub } });
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const bridgeCalls = calls.filter((entry) => entry.url === '/deepseek-design/api');
+  assert.equal(bridgeCalls.length, 0, 'the bridge must not poll without a real document.body');
+  client.store.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// V1.1 audit fixes (client half) — BUG-02/03/05/09/15/16/17/18/20.
+// ---------------------------------------------------------------------------
+
+const WORKSPACE_SCOPE = 'workspace:/workspace/alpha';
+
+function auditIndex(projectId, extraProjects = []) {
+  return JSON.stringify({
+    version: 2,
+    scopeMode: 'workspace',
+    legacyMigrated: true,
+    activeByScope: { [WORKSPACE_SCOPE]: projectId },
+    projects: [
+      { id: projectId, name: 'Audit project', scopeKey: WORKSPACE_SCOPE, createdAt: 1, updatedAt: 1 },
+      ...extraProjects,
+    ],
+  });
+}
+
+function auditDoc(overrides = {}) {
+  return JSON.stringify({
+    version: 1,
+    project: { name: 'Audit project', aspect: '16:9', aspectInitialized: true },
+    autoImportVersion: 3,
+    autoImportSince: 0,
+    autoImportSkipped: [],
+    assets: [],
+    generations: [],
+    timeline: { video: [], audio: [], music: [] },
+    chat: { messages: [] },
+    ...overrides,
+  });
+}
+
+async function settleSessionMedia(rounds = 24) {
+  for (let index = 0; index < rounds; index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+test('Restoring a backup baselines session auto-import so removed conversation media cannot return (BUG-02)', async () => {
+  const projectId = 'prj_restore_baseline';
+  const beforeLoad = Date.now();
+  const currentDoc = auditDoc({
+    // The live project already imported the conversation export: its baseline is
+    // newer than the item, so the first sync must not fetch it.
+    autoImportSince: beforeLoad,
+    assets: [{
+      id: 'asset-media',
+      name: 'conversation.webm',
+      kind: 'video',
+      mime: 'video/webm',
+      size: 10,
+      duration: 2,
+      width: 1280,
+      height: 720,
+      blobId: null,
+      source: 'conversation',
+      originKey: 'attachment:item-1',
+      attachmentId: 'item-1',
+      createdAt: 2000,
+    }],
+  });
+  const backupDoc = auditDoc({
+    project: { name: 'Backup project', aspect: '16:9', aspectInitialized: true },
+    // The older document carries the old (pre-import) cutoff.
+    autoImportSince: 1,
+    assets: [{
+      id: 'asset-kept',
+      name: 'kept.webm',
+      kind: 'video',
+      mime: 'video/webm',
+      size: 10,
+      duration: 2,
+      width: 1280,
+      height: 720,
+      blobId: null,
+      createdAt: 1,
+    }],
+  });
+  const client = loadClient({
+    seedStorage: {
+      [INDEX_KEY]: auditIndex(projectId),
+      [DOC_PREFIX + projectId]: currentDoc,
+      [BACKUP_KEY_PREFIX + projectId]: JSON.stringify({
+        version: 1,
+        projectId,
+        snapshots: [{ at: 1000, doc: JSON.parse(backupDoc) }],
+      }),
+    },
+    sessionMedia: [{
+      attachmentId: 'item-1',
+      kind: 'video',
+      bytes: 10,
+      createdAt: 2000,
+      name: 'conversation.webm',
+      url: '/deepseek-design/session-object?sessionId=s1&attachmentId=item-1',
+      mediaType: 'video/webm',
+    }],
+  });
+  const { store, mediaDownloads, sessionMedia, runIntervals } = client;
+  await settleSessionMedia(4);
+  assert.equal(store.getSnapshot().assets.length, 1, 'the live project has the conversation asset');
+  assert.equal(mediaDownloads.filter((id) => id === 'item-1').length, 0, 'nothing is fetched before the restore');
+
+  assert.equal(store.restoreProjectBackup(), true);
+  await settleSessionMedia(10);
+  let state = store.getSnapshot();
+  assert.equal(state.project.name, 'Backup project');
+  assert.deepEqual([...state.assets.map((asset) => asset.id)], ['asset-kept']);
+  assert.ok(state.autoImportSince >= beforeLoad, 'the cutoff is re-baselined at restore time');
+  assert.equal(mediaDownloads.filter((id) => id === 'item-1').length, 0,
+    'the conversation media removed by the restore must not be re-imported (BUG-02)');
+
+  runIntervals(4000);
+  await settleSessionMedia(10);
+  assert.equal(mediaDownloads.filter((id) => id === 'item-1').length, 0, 'later polls keep the restore baseline');
+
+  // Genuine post-restore exports must stay importable.
+  sessionMedia.push({
+    attachmentId: 'item-2',
+    kind: 'video',
+    bytes: 10,
+    createdAt: Date.now() + 10_000,
+    name: 'new.webm',
+    url: '/deepseek-design/session-object?sessionId=s1&attachmentId=item-2',
+    mediaType: 'video/webm',
+  });
+  runIntervals(4000);
+  await waitForClientCondition(() => mediaDownloads.includes('item-2'), 'post-restore export download');
+  store.dispose();
+});
+
+test('A transient session-media failure is retried for a bounded number of polls (BUG-03)', async () => {
+  const projectId = 'prj_retry';
+  const client = loadClient({
+    seedStorage: {
+      [INDEX_KEY]: auditIndex(projectId),
+      [DOC_PREFIX + projectId]: auditDoc({ autoImportSince: 1 }),
+    },
+    sessionMedia: [{
+      attachmentId: 'item-retry',
+      kind: 'video',
+      bytes: 10,
+      createdAt: 2000,
+      name: 'retry.webm',
+      url: '/deepseek-design/session-object?sessionId=s1&attachmentId=item-retry',
+      mediaType: 'video/webm',
+    }],
+    mediaFailures: 99,
+  });
+  const { store, mediaDownloads, runIntervals } = client;
+  await waitForClientCondition(() => mediaDownloads.length >= 1, 'first download attempt');
+  assert.equal(store.getSnapshot().toast, null, 'a transient failure does not alarm the user');
+
+  runIntervals(4000);
+  await waitForClientCondition(() => mediaDownloads.length >= 2, 'second download attempt');
+  runIntervals(4000);
+  await waitForClientCondition(() => mediaDownloads.length >= 3, 'third download attempt');
+  assert.equal(mediaDownloads.length, 3, 'the transient failure is retried, not skipped');
+
+  runIntervals(4000);
+  await settleSessionMedia(10);
+  assert.equal(mediaDownloads.length, 3, 'the retry is bounded and then permanently deduped');
+  assert.match(store.getSnapshot().toast?.text ?? '', /Could not import 1 conversation file/);
+  store.dispose();
+});
+
+test('A permanently unimportable session-media item is deduped without downloads (BUG-03)', async () => {
+  const projectId = 'prj_retry_permanent';
+  const client = loadClient({
+    seedStorage: {
+      [INDEX_KEY]: auditIndex(projectId),
+      [DOC_PREFIX + projectId]: auditDoc({ autoImportSince: 1 }),
+    },
+    sessionMedia: [{
+      attachmentId: 'item-huge',
+      kind: 'video',
+      bytes: 10 * 1024 * 1024 * 1024,
+      createdAt: 2000,
+      name: 'huge.webm',
+      url: '/deepseek-design/session-object?sessionId=s1&attachmentId=item-huge',
+      mediaType: 'video/webm',
+    }],
+  });
+  const { store, mediaDownloads, runIntervals } = client;
+  await settleSessionMedia(6);
+  assert.equal(mediaDownloads.length, 0, 'the size check rejects it before any download');
+  assert.match(store.getSnapshot().toast?.text ?? '', /Could not import 1 conversation file/);
+  runIntervals(4000);
+  await settleSessionMedia(6);
+  assert.equal(mediaDownloads.length, 0, 'a permanent rejection is not retried');
+  store.dispose();
+});
+
+test('Deleting an asset keeps media bytes referenced by a retained backup snapshot (BUG-05)', async () => {
+  const fakeDb = createFakeIndexedDb();
+  const client = loadClient({ globals: { indexedDB: fakeDb } });
+  const { store } = client;
+  const media = () => fakeDb._stores('deepseek-design-media').get('media');
+  const addVideo = (name, bytes) => store.addExportedVideo({
+    blob: new Blob([bytes], { type: 'video/webm' }),
+    name,
+    duration: 2,
+  }, 'en');
+
+  await addVideo('A.webm', [1, 2, 3]);
+  const assetA = store.getSnapshot().assets.find((asset) => asset.name === 'A.webm');
+  assert.ok(assetA && typeof assetA.blobId === 'string');
+  assert.equal(store.backupNow(), true, 'the snapshot references A');
+
+  await addVideo('B.webm', [4, 5, 6]);
+  const assetB = store.getSnapshot().assets.find((asset) => asset.name === 'B.webm');
+  assert.ok(assetB && typeof assetB.blobId === 'string');
+  await store.deleteAsset(assetB.id);
+  assert.equal(store.getSnapshot().assets.length, 1);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(media().has(assetB.blobId), false, 'bytes not referenced by any snapshot are deleted');
+
+  await store.deleteAsset(assetA.id);
+  assert.equal(store.getSnapshot().assets.length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(media().has(assetA.blobId), true, 'bytes referenced by the retained snapshot survive (BUG-05)');
+
+  assert.equal(store.restoreProjectBackup(), true);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const state = store.getSnapshot();
+  assert.equal(state.assets.length, 1);
+  assert.equal(state.assets[0].id, assetA.id);
+  assert.equal(state.assets[0].missing, false, 'the restored asset still has its media bytes');
+  store.dispose();
+});
+
+test('Switching projects clears the stale backup-too-large hint (BUG-09)', async () => {
+  const projectId = 'prj_large_hint';
+  const otherId = 'prj_small_hint';
+  const clips = [];
+  for (let index = 0; index < 12_000; index += 1) {
+    clips.push({ id: 'clip-' + index, kind: 'bed', track: 'music', name: 'Score', start: index * 12, sourceIn: 0, duration: 12, sourceDuration: 12, seed: index + 1 });
+  }
+  const client = loadClient({
+    seedStorage: {
+      [INDEX_KEY]: auditIndex(projectId, [
+        { id: otherId, name: 'Small project', scopeKey: WORKSPACE_SCOPE, createdAt: 2, updatedAt: 2 },
+      ]),
+      [DOC_PREFIX + projectId]: auditDoc({
+        project: { name: 'Large project', aspect: '16:9', aspectInitialized: true },
+        timeline: { video: [], audio: [], music: clips },
+      }),
+      [DOC_PREFIX + otherId]: auditDoc({ project: { name: 'Small project', aspect: '16:9', aspectInitialized: true } }),
+    },
+  });
+  const { store } = client;
+  assert.equal(store.backupNow(), false, 'the oversized project is not snapshotted');
+  assert.equal(store.getSnapshot().projects.backup.tooLarge, true);
+  assert.equal(await store.switchProject(otherId), true);
+  assert.equal(store.getSnapshot().project.name, 'Small project');
+  assert.equal(store.getSnapshot().projects.backup.tooLarge, false, 'the hint belongs to the previous project and is cleared (BUG-09)');
+  store.dispose();
+});
+
+test('A corrupt project document is copied to a backup key and surfaced before it is treated as new (BUG-15)', async () => {
+  const projectId = 'prj_corrupt';
+  const corruptRaw = '{"version":1,"project":{"name":"Broken"';
+  const client = loadClient({
+    seedStorage: {
+      [INDEX_KEY]: auditIndex(projectId),
+      [DOC_PREFIX + projectId]: corruptRaw,
+    },
+  });
+  await settleSessionMedia(2);
+  assert.equal(client.storage.get(DOC_PREFIX + projectId + '.backup'), corruptRaw,
+    'the exact corrupt bytes are preserved under the document backup key');
+  let state = client.store.getSnapshot();
+  assert.equal(state.project.name, 'Audit project', 'the index name is used for the new project');
+  assert.equal(state.toast.tone, 'error');
+  assert.match(state.toast.text, /corrupt/i);
+  client.store.dispose();
+
+  // A structurally valid but unknown-version document is preserved too.
+  const unknownRaw = JSON.stringify({ version: 2, project: { name: 'Future' } });
+  const second = loadClient({
+    seedStorage: {
+      [INDEX_KEY]: auditIndex(projectId),
+      [DOC_PREFIX + projectId]: unknownRaw,
+    },
+  });
+  await settleSessionMedia(2);
+  assert.equal(second.storage.get(DOC_PREFIX + projectId + '.backup'), unknownRaw);
+  assert.equal(second.store.getSnapshot().toast.tone, 'error');
+  second.store.dispose();
+});
+
+test('A failed deleteProject keeps the active project and its document intact (BUG-17)', async () => {
+  const projectId = 'prj_only';
+  const client = loadClient({
+    seedStorage: {
+      [INDEX_KEY]: auditIndex(projectId),
+      [DOC_PREFIX + projectId]: auditDoc({ project: { name: 'Only project', aspect: '16:9', aspectInitialized: true } }),
+    },
+  });
+  const { store, storage, sandbox } = client;
+  const docKey = DOC_PREFIX + projectId;
+  assert.equal(storage.has(docKey), true);
+  const storageApi = sandbox.localStorage;
+  const originalSetItem = storageApi.setItem;
+  let indexWrites = 0;
+  storageApi.setItem = (key, value) => {
+    if (key === INDEX_KEY) {
+      indexWrites += 1;
+      // The removal write succeeds; resolving the replacement project fails.
+      if (indexWrites === 2) throw new Error('QuotaExceededError');
+    }
+    return originalSetItem(key, value);
+  };
+  try {
+    await assert.rejects(() => store.deleteProject(projectId), /save/i);
+  } finally {
+    storageApi.setItem = originalSetItem;
+  }
+  const index = JSON.parse(storage.get(INDEX_KEY));
+  assert.equal(index.projects.some((entry) => entry.id === projectId), true, 'the project stays in the index');
+  assert.equal(index.activeByScope[WORKSPACE_SCOPE], projectId);
+  assert.equal(storage.has(docKey), true, 'the project document is not removed');
+  const state = store.getSnapshot();
+  assert.equal(state.projects.activeId, projectId, 'the active project is unchanged');
+  assert.equal(state.project.name, 'Only project');
+  // The restored index must keep working for later saves.
+  store.setProjectName('Only project renamed');
+  await new Promise((resolve) => setTimeout(resolve, 550));
+  assert.equal(store.getSnapshot().persistence.status, 'saved');
+  assert.equal(JSON.parse(storage.get(docKey)).project.name, 'Only project renamed');
+  store.dispose();
+});
+
+test('flushSave reports a failed persistence state when no project scope is ready (BUG-18)', async () => {
+  const client = loadClient({ cwd: '' });
+  const { store } = client;
+  assert.equal(store.getSnapshot().projects.ready, false, 'the unresolved-cwd fallback is still pending');
+  store.setProjectName('Before ready');
+  await new Promise((resolve) => setTimeout(resolve, 550));
+  const state = store.getSnapshot();
+  assert.equal(state.projects.ready, false);
+  assert.equal(state.persistence.status, 'error', 'a dropped write is reported as failed, never saved');
+  assert.equal(state.persistence.error, 'scope-not-ready', 'the dropped write is surfaced to callers');
+  store.dispose();
+});
+
+test('Overlapping media hydration creates one object URL per asset (BUG-13)', async () => {
+  const fakeDb = createFakeIndexedDb();
+  const first = loadClient({ globals: { indexedDB: fakeDb } });
+  const asset = await first.store.addExportedVideo({
+    blob: new Blob([1, 2, 3], { type: 'video/webm' }),
+    name: 'hydrate.webm',
+    duration: 2,
+  }, 'en');
+  await new Promise((resolve) => setTimeout(resolve, 550));
+  first.store.dispose();
+
+  const urls = [];
+  const second = loadClient({
+    storage: first.storage,
+    globals: {
+      indexedDB: fakeDb,
+      URL: {
+        createObjectURL() {
+          const url = 'blob:hydrate-' + (urls.length + 1);
+          urls.push(url);
+          return url;
+        },
+        revokeObjectURL() {},
+      },
+    },
+  });
+  // The project load already started one hydration; init() starts a second one
+  // synchronously, before the first indexedDB read resolves.
+  await second.store.init();
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(urls.length, 1, 'overlapping hydration must not create duplicate object URLs');
+  const state = second.store.getSnapshot();
+  assert.equal(state.assets.length, 1);
+  assert.equal(state.assets[0].id, asset.id);
+  assert.equal(state.assets[0].objectUrl, urls[0]);
+  assert.equal(state.assets[0].missing, false);
+  second.store.dispose();
+});
+
+test('missing timeline media is detected so export can block black frames (BUG-20)', async () => {
+  const { core } = loadClient();
+  const assets = [
+    { id: 'present', kind: 'video', missing: false },
+    { id: 'gone', kind: 'video', missing: true },
+  ];
+  const timeline = {
+    video: [
+      { id: 'ok-clip', kind: 'asset', track: 'video', assetId: 'present', start: 0, duration: 2, sourceIn: 0, sourceDuration: 2 },
+      { id: 'missing-clip', kind: 'asset', track: 'video', assetId: 'gone', start: 3, duration: 2, sourceIn: 0, sourceDuration: 2 },
+      { id: 'generation-clip', kind: 'generation', track: 'video', generationId: 'gen-1', start: 5, duration: 2, sourceIn: 0, sourceDuration: 2 },
+    ],
+    audio: [{ id: 'audio-missing', kind: 'audio', track: 'audio', assetId: 'absent', start: 0, duration: 2, sourceIn: 0, sourceDuration: 2 }],
+    music: [],
+  };
+  const missing = core.missingTimelineMediaClips(timeline, assets);
+  assert.deepEqual([...missing.map((clip) => clip.id)].sort(), ['audio-missing', 'missing-clip']);
+  assert.deepEqual([...core.missingTimelineVideoClips(timeline, assets).map((clip) => clip.id)], ['missing-clip']);
+  assert.equal(core.hasVideo(timeline), true, 'hasVideo alone still only checks clip durations');
+
+  const { store } = loadClient();
+  await store.importProjectFile({
+    version: 1,
+    project: { name: 'Missing media', aspect: '16:9' },
+    assets: [{ id: 'gone-asset', name: 'gone.mp4', kind: 'video', mime: 'video/mp4', duration: 2, width: 1280, height: 720, blobId: null }],
+    timeline: {
+      video: [{ id: 'gone-clip', kind: 'asset', track: 'video', assetId: 'gone-asset', start: 0, duration: 2, sourceIn: 0, sourceDuration: 2 }],
+      audio: [],
+      music: [],
+    },
+  }, 'en');
+  const state = store.getSnapshot();
+  assert.equal(state.assets[0].missing, true);
+  assert.equal(core.missingTimelineVideoClips(state.timeline, state.assets).length, 1);
+  store.dispose();
+});
+
+test('the export job registry is bounded and keeps in-flight jobs (BUG-16)', () => {
+  const { sandbox } = loadClient();
+  const { setExportJob, exportJobFor, EXPORT_JOB_LIMIT } = sandbox.__UI;
+  assert.ok(Number.isInteger(EXPORT_JOB_LIMIT) && EXPORT_JOB_LIMIT > 0);
+  for (let index = 0; index < EXPORT_JOB_LIMIT + 8; index += 1) {
+    setExportJob('job-' + index, { status: 'ready', progress: 1 });
+  }
+  const retained = [];
+  for (let index = 0; index < EXPORT_JOB_LIMIT + 8; index += 1) {
+    if (exportJobFor('job-' + index) !== null) retained.push(index);
+  }
+  assert.equal(retained.length, EXPORT_JOB_LIMIT, 'finished job records are evicted beyond the limit');
+  assert.equal(exportJobFor('job-0'), null, 'the oldest finished job is evicted');
+  assert.notEqual(exportJobFor('job-' + (EXPORT_JOB_LIMIT + 7)), null, 'the newest job is kept');
+
+  setExportJob('job-active', { status: 'rendering' });
+  for (let index = 0; index < EXPORT_JOB_LIMIT + 4; index += 1) setExportJob('later-' + index, { status: 'ready' });
+  assert.notEqual(exportJobFor('job-active'), null, 'an in-flight job is never evicted');
 });

@@ -37,13 +37,12 @@ test('plugin manifest exports a valid PNG icon', () => {
   assert.equal(icon.width, 128);
   assert.equal(icon.height, 128);
   assert.ok(icon.bytes <= MAX_ICON_BYTES, `icon is ${icon.bytes} bytes; plugin limit is ${MAX_ICON_BYTES}`);
-
 });
 
 test('manifest keeps the Host bundle and Client registration intact', () => {
   const pkg = readJson(join(PLUGIN, 'package.json'));
   assert.equal(pkg.name, '@local/deepseek-design-workbench');
-  assert.equal(pkg.version, '1.0.0');
+  assert.equal(pkg.version, '1.1.0');
   assert.equal(pkg.private, true);
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
@@ -94,8 +93,8 @@ test('export worker is a self-contained, network-disabled classic worker', () =>
 test('plugin display metadata is localized and current', () => {
   const zh = readJson(join(PLUGIN, 'locale', 'zh.json')).meta;
   const en = readJson(join(PLUGIN, 'locale', 'en.json')).meta;
-  assert.match(zh.title, /1\.0\.0/);
-  assert.match(en.title, /1\.0\.0/);
+  assert.match(zh.title, /1\.1\.0/);
+  assert.match(en.title, /1\.1\.0/);
   for (const [locale, meta] of Object.entries({ zh, en })) {
     assert.equal(typeof meta.title, 'string', `${locale} title`);
     assert.ok(meta.title.trim().length > 0, `${locale} title is empty`);
@@ -104,10 +103,10 @@ test('plugin display metadata is localized and current', () => {
     assert.doesNotMatch(meta.description, /Liquid Glass/i, `${locale} still has stale Liquid Glass copy`);
   }
   const changelog = readFileSync(join(PLUGIN, 'CHANGELOG.md'), 'utf8');
-  assert.match(changelog, /^## 1\.0\.0 — /m, 'CHANGELOG must document the 1.0.0 release');
-  assert.match(changelog, /Plugin version is `1\.0\.0`/);
+  assert.match(changelog, /^## 1\.1\.0 — /m, 'CHANGELOG must document the 1.1.0 release');
+  assert.match(changelog, /Plugin version is `1\.1\.0`/);
   const readme = readFileSync(join(PLUGIN, 'README.md'), 'utf8');
-  assert.match(readme, /current release is 1\.0\.0/);
+  assert.match(readme, /current release is 1\.1\.0/);
   assert.match(readme, /icon\.png/);
   assert.doesNotMatch(readme, /icon\.svg/);
   assert.doesNotMatch(readme, /Liquid Glass/i);

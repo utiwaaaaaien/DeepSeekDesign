@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * DeepSeekDesign — real-DSH-Web UI smoke test.
+ * DeepSeek Design — real-DSH-Web UI smoke test.
  *
- * Boots DeepSeek Harness Web in a new temporary profile, installs the plugin, launches
+ * Boots a fully isolated DeepSeek Harness Web instance (temporary DSH_HOME, copied
+ * profile whose DeepSeek Design dependency stays linked to this workspace), launches
  * headless Google Chrome, drives the REAL workbench UI over the DevTools Protocol, and
- * asserts the 0.9.6 interaction flows:
+ * asserts the retained V0.9.6/V1.0.0 interaction flows plus the V1.1 additions:
  *
- *   1. app boots, the "DeepSeekDesign" sidebar entry opens the workbench overlay, and the
+ *   1. app boots, the "DeepSeek Design" sidebar entry opens the workbench overlay, and the
  *      overlay is an aria-modal dialog with the covered app root inert (V1.0.0);
  *   2. a generated WebM video and WAV audio are dropped onto the asset library
  *      (DataTransfer + DragEvent) and appear as asset cards;
@@ -21,29 +22,49 @@
  *      conversation column is hidden so the preview row cannot collapse);
  *   8. the Projects menu is workspace-only, exposes the per-minute backup toggle
  *      (which persists), and offers the V1.0.0 clear-all-backups action;
- *   9. the export modal opens and closes without errors.
+ *   9. the export modal opens and closes without errors (V1.0.0);
+ *  10. V1.1 appearance: the isolated instance keeps the default `system` appearance
+ *      preference and headless Chromium reports a light color scheme, so the workbench
+ *      must start on the light palette; CDP `Emulation.setEmulatedMedia`
+ *      prefers-color-scheme:dark must flip the Harness document to
+ *      `body[data-ds-dark-theme]` and the workbench to the dark palette (same document,
+ *      no reload), and emulating light again must restore the light palette;
+ *  11. V1.1 conversation timeline bridge: the live workbench publishes full
+ *      `timeline/sync` snapshots to POST /deepseek-design/api and the real Host answers
+ *      2xx; a page-side fetch wrapper then serves ONE crafted conversation edit command
+ *      (`move` to 3 s) for the next full sync, and the real timeline clip moves to 3 s
+ *      while the workbench acknowledges the command with `ok:true`, the command id and a
+ *      newer revision, with no error ack and no leaked fetch wrapper.
  *
  * Any uncaught page exception / console.error / error log entry from the moment the
  * app is navigated is collected and fails the run.
  *
- * Requirements: Node >= 22, the DeepSeek Harness CLI, and Google Chrome.
- * The test uses a temporary DSH_HOME and Chrome profile, with both services
- * bound to loopback. It installs from source unless a release tarball is supplied.
+ * Isolation rules: the user's running Harness app is never touched. A temporary
+ * DSH_HOME is created, the desktop profile is COPIED (read-only source), the copied
+ * plugin node_modules link is rewritten to the absolute workspace path, `dsh web`
+ * binds 127.0.0.1 with an OS-chosen port, and Chrome runs with a throwaway
+ * --user-data-dir. Everything is cleaned up; no product file is modified.
+ *
+ * Requirements: Node >= 22 (global WebSocket/fetch), Google Chrome, the DeepSeek
+ * Harness app installed (for the `dsh` CLI), and the desktop profile that links the
+ * DeepSeek Design plugin (default `~/.dsh/profiles/desktop`).
  *
  * Usage:
  *   node scripts/ui-smoke.mjs
- *   DSH_PLUGIN_TARBALL=/path/to/release.tgz node scripts/ui-smoke.mjs
  *   DSH_CHROME_BIN=/path/to/Chrome node scripts/ui-smoke.mjs
+ *   DSH_PROFILE_SOURCE=/path/to/profile node scripts/ui-smoke.mjs   # source profile
+ *   UI_SMOKE_HEADED=1 node scripts/ui-smoke.mjs                     # visible Chrome
+ *   UI_SMOKE_KEEP=1 node scripts/ui-smoke.mjs                       # keep temp state
  *
  * Prints one PASS/FAIL line per assertion and exits non-zero on any failure or
  * uncaught error.
  */
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -54,7 +75,7 @@ const DSH_LAUNCHER = process.env.DSH_BIN
 const CHROME_BIN = process.env.DSH_CHROME_BIN
   || process.env.CHROME_BIN
   || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const TARBALL = process.env.DSH_PLUGIN_TARBALL;
+const PROFILE_SOURCE = process.env.DSH_PROFILE_SOURCE || join(homedir(), '.dsh', 'profiles', 'desktop');
 const HEADED = process.env.UI_SMOKE_HEADED === '1';
 const KEEP = process.env.UI_SMOKE_KEEP === '1';
 const BOOT_TIMEOUT_MS = 90_000;
@@ -115,24 +136,47 @@ async function waitFor(predicate, label, timeoutMs, intervalMs = 150) {
 // Isolated DSH_HOME + profile
 // ---------------------------------------------------------------------------
 
+function copyDirectory(source, target) {
+  cpSync(source, target, {
+    recursive: true,
+    force: true,
+    errorOnExist: false,
+    verbatimSymlinks: true,
+    filter: (from) => !from.split('/').includes('.plugin-manager'),
+  });
+}
+
 function prepareHome(rootDir) {
+  if (!existsSync(PROFILE_SOURCE)) {
+    throw new Error('source DSH profile not found: ' + PROFILE_SOURCE
+      + ' (the user profile must link the DeepSeek Design plugin; set DSH_PROFILE_SOURCE to override)');
+  }
   const home = join(rootDir, 'home');
-  const profileDir = join(home, 'profiles', 'ui-smoke');
-  const env = { ...process.env, DSH_HOME: home };
-  const runDsh = (args) => {
-    const result = spawnSync(DSH_LAUNCHER, args, {
-      cwd: rootDir,
-      env,
-      encoding: 'utf8',
-      timeout: 60_000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    if (result.status !== 0) {
-      throw new Error('DSH profile setup failed: ' + (result.error ?? (result.stdout + result.stderr)));
-    }
-  };
-  runDsh(['--profile', 'ui-smoke', '--from-default-profile', 'web', '--dump-config']);
-  runDsh(['plugin', '--profile', 'ui-smoke', 'add', TARBALL ? resolve(TARBALL) : PLUGIN_DIR]);
+  const profilesDir = join(home, 'profiles');
+  const profileDir = join(profilesDir, 'ui-smoke');
+  const pluginLink = join(profileDir, 'node_modules', '@local', 'deepseek-design-workbench');
+  cpSync(PROFILE_SOURCE, profileDir, {
+    recursive: true,
+    force: true,
+    errorOnExist: false,
+    verbatimSymlinks: true,
+    filter: (from) => !from.split('/').includes('.plugin-manager'),
+  });
+  // Keep the shipped dependency link absolute: the copied profile lives elsewhere,
+  // and the plugin must resolve to THIS workspace checkout, not a stale path.
+  // The source profile may link the plugin (development install) or hold a real
+  // copy (profile tarball install): replace either with a symlink to this
+  // workspace so the smoke test always exercises the checked-out source.
+  rmSync(pluginLink, { force: true, recursive: true });
+  symlinkSync(PLUGIN_DIR, pluginLink);
+  // Fail fast when the profile does not actually pull this plugin in.
+  const manifest = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'));
+  const deps = manifest.dependencies ?? {};
+  const hasLocalDependency = Object.prototype.hasOwnProperty.call(deps, '@local/deepseek-design-workbench');
+  const hasBundle = (manifest.dsh?.profile?.bundles ?? []).includes('@local/deepseek-design-workbench');
+  if (!hasLocalDependency && !hasBundle) {
+    throw new Error('source profile does not depend on @local/deepseek-design-workbench: ' + PROFILE_SOURCE);
+  }
   return { home, profileDir };
 }
 
@@ -332,6 +376,16 @@ class CdpConnection {
 function launchChrome(profileDir) {
   const args = [
     ...(HEADED ? [] : ['--headless=new']),
+    // Headless test runs load no untrusted page and may execute inside a
+    // sandboxed CI container where Chrome's own setuid sandbox and crashpad
+    // reporter cannot start (SIGTRAP / CDP socket closes); disable both so the
+    // DevTools harness stays attached.
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-crash-reporter',
+    '--disable-breakpad',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
     '--remote-debugging-port=0',
     '--remote-debugging-address=127.0.0.1',
     '--remote-allow-origins=*',
@@ -567,7 +621,7 @@ async function pageVisibleMask(cdp) {
 
 async function pageNoticeState(cdp) {
   return cdp.evaluate(`(() => {
-    const sidebar = document.querySelector('button[aria-label="DeepSeekDesign"]');
+    const sidebar = document.querySelector('button[aria-label="DeepSeek Design"]');
     const rect = sidebar === null ? null : sidebar.getBoundingClientRect();
     const hit = rect === null ? null : document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
     const body = document.body?.innerText ?? '';
@@ -638,6 +692,185 @@ async function pageSyntheticKey(cdp, key, code, modifiers = {}) {
   })()`);
 }
 
+/** Read the live appearance state of the workbench and the Harness document (V1.1). */
+async function pageThemeState(cdp) {
+  return cdp.evaluate(`(() => {
+    const root = document.querySelector('.dsd-root');
+    const surface = (selector) => {
+      const element = document.querySelector(selector);
+      return element === null ? null : getComputedStyle(element).backgroundColor;
+    };
+    const style = root === null ? null : getComputedStyle(root);
+    return {
+      rootPresent: root !== null,
+      bg: style === null ? null : style.backgroundColor,
+      bgToken: style === null ? null : style.getPropertyValue('--dsd-bg').trim(),
+      colorScheme: style === null ? null : style.colorScheme,
+      bodyDark: document.body.hasAttribute('data-ds-dark-theme'),
+      bodySource: document.body.getAttribute('data-ds-theme-source'),
+      prefersDark: matchMedia('(prefers-color-scheme: dark)').matches,
+      topbarBg: surface('.dsd-topbar'),
+      timelineBg: surface('.dsd-timeline'),
+      rootProbe: root === null ? null : root.getAttribute('data-dsd-theme-probe'),
+      marker: window.__dsdThemeMarker ?? null,
+      navCount: performance.getEntriesByType('navigation').length,
+      href: location.href,
+    };
+  })()`);
+}
+
+/**
+ * Install a page-side fetch wrapper for the V1.1 conversation bridge E2E.
+ *
+ * It records every `timeline/sync` and `timeline/ack` request the real workbench
+ * sends to POST /deepseek-design/api and, once `serve` is armed and the base
+ * revision is known, answers exactly ONE full sync with a crafted
+ * `deepseek_design_edit_timeline` command (move the lane clip to 3 s). Every
+ * other request is forwarded to the saved original fetch, which is restored at
+ * the end of the check, so no wrapper leaks into later checks.
+ */
+async function pageInstallBridgeWrapper(cdp) {
+  return cdp.evaluate(`(() => {
+    if (window.__dsdSmokeBridge !== undefined) return { installed: true, already: true };
+    const original = window.fetch;
+    const bridge = {
+      original,
+      installedAt: Date.now(),
+      serve: false,
+      baseRevision: null,
+      served: null,
+      syncs: [],
+      acks: [],
+      error: null,
+      forwarded: 0,
+    };
+    window.__dsdSmokeBridge = bridge;
+    window.fetch = async function (...args) {
+      const state = window.__dsdSmokeBridge;
+      try {
+        const input = args[0];
+        const init = args[1];
+        const url = typeof input === 'string'
+          ? input
+          : (input !== null && input !== undefined && typeof input.url === 'string' ? input.url : '');
+        const body = url.indexOf('/deepseek-design/api') !== -1
+          && init !== null && typeof init === 'object' && typeof init.body === 'string'
+          ? JSON.parse(init.body)
+          : null;
+        if (body !== null && body.kind === 'timeline/sync') {
+          const full = Number.isInteger(body.revision);
+          const timeline = full && body.timeline !== null && typeof body.timeline === 'object' ? body.timeline : null;
+          const video = timeline !== null && Array.isArray(timeline.video) ? timeline.video : [];
+          const record = {
+            at: Date.now(),
+            full,
+            revision: full ? body.revision : null,
+            sessionId: typeof body.sessionId === 'string' ? body.sessionId : '',
+            projectId: full ? body.projectId : null,
+            videoCount: full ? video.length : null,
+            editing: full ? body.editing === true : false,
+            status: null,
+            crafted: false,
+          };
+          const wantsServe = full
+            && state.serve === true
+            && state.served === null
+            && state.baseRevision !== null
+            && body.revision >= state.baseRevision;
+          if (wantsServe) {
+            const target = video.find((clip) => clip !== null && clip.id === window.__dsdSmokeClipId) ?? video[0];
+            if (target !== undefined && target !== null && typeof target.id === 'string') {
+              state.served = {
+                at: Date.now(),
+                revision: body.revision,
+                clipId: target.id,
+                projectId: body.projectId ?? null,
+                videoCount: video.length,
+              };
+              record.crafted = true;
+              state.syncs.push(record);
+              const payload = {
+                ok: true,
+                v: 1,
+                commands: [{
+                  id: 'cmd-ui-smoke',
+                  action: 'edit',
+                  expectedRevision: body.revision,
+                  expectedProjectId: body.projectId,
+                  operations: [{ kind: 'move', clipId: target.id, start: 3 }],
+                }],
+              };
+              return new Response(JSON.stringify(payload), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+          }
+          const response = await state.original.apply(window, args);
+          record.status = response.status;
+          state.syncs.push(record);
+          return response;
+        }
+        if (body !== null && body.kind === 'timeline/ack') {
+          const ack = { at: Date.now(), body, status: null, response: null };
+          state.acks.push(ack);
+          const response = await state.original.apply(window, args);
+          ack.status = response.status;
+          try { ack.response = await response.clone().json(); } catch { ack.response = null; }
+          return response;
+        }
+      } catch (error) {
+        state.error = error !== null && error !== undefined && typeof error.message === 'string' ? error.message : String(error);
+      }
+      state.forwarded += 1;
+      return state.original.apply(window, args);
+    };
+    return { installed: true, originalIsFetch: typeof original === 'function' };
+  })()`);
+}
+
+async function pageBridgeState(cdp) {
+  return cdp.evaluate(`(() => {
+    const bridge = window.__dsdSmokeBridge;
+    if (bridge === undefined) return null;
+    return {
+      installedAt: bridge.installedAt,
+      serve: bridge.serve,
+      baseRevision: bridge.baseRevision,
+      served: bridge.served,
+      syncs: bridge.syncs,
+      acks: bridge.acks,
+      error: bridge.error,
+      forwarded: bridge.forwarded,
+    };
+  })()`);
+}
+
+/** Read the video lane clip geometry (left/width are percentages of the view span). */
+async function pageVideoClip(cdp) {
+  return cdp.evaluate(`(() => {
+    const clip = document.querySelector('.dsd-clip[data-track="video"]');
+    if (clip === null) return null;
+    return {
+      id: clip.getAttribute('data-clip-id'),
+      left: clip.style.left,
+      width: clip.style.width,
+      leftPercent: Number.parseFloat(clip.style.left),
+      widthPercent: Number.parseFloat(clip.style.width),
+      label: (clip.getAttribute('aria-label') || '').slice(0, 120),
+    };
+  })()`);
+}
+
+async function pageRestoreFetch(cdp) {
+  return cdp.evaluate(`(() => {
+    const bridge = window.__dsdSmokeBridge;
+    if (bridge === undefined) return { restored: false, reason: 'wrapper missing' };
+    window.fetch = bridge.original;
+    return { restored: window.fetch === bridge.original };
+  })()`);
+}
+
 // ---------------------------------------------------------------------------
 // Main run
 // ---------------------------------------------------------------------------
@@ -666,14 +899,14 @@ async function main() {
     if (!home.startsWith(tmpdir()) || home.startsWith(join(homedir(), '.dsh'))) {
       throw new Error('refusing to run with a non-temporary DSH_HOME: ' + home);
     }
-    pass('fresh isolated DSH profile created', 'home=' + home);
-    const installedPlugin = join(profileDir, 'node_modules', '@local', 'deepseek-design-workbench');
-    const pluginManifest = JSON.parse(readFileSync(join(installedPlugin, 'package.json'), 'utf8'));
-    const fileHash = (file) => createHash('sha256').update(readFileSync(join(installedPlugin, file))).digest('hex').slice(0, 12);
+    pass('isolated DSH_HOME + copied desktop profile created', 'home=' + home);
+    const pluginManifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'package.json'), 'utf8'));
+    const fileHash = (file) => createHash('sha256').update(readFileSync(join(PLUGIN_DIR, file))).digest('hex').slice(0, 12);
     console.log('[ui-smoke] plugin under test: @local/deepseek-design-workbench@' + pluginManifest.version
       + ' | client.js ' + fileHash('client.js') + ' | index.js ' + fileHash('index.js')
       + ' | export-worker.js ' + fileHash('export-worker.js'));
-    console.log('[ui-smoke] install source: ' + (TARBALL ? 'release tarball' : 'local source'));
+    console.log('[ui-smoke] source profile: ' + PROFILE_SOURCE);
+    console.log('[ui-smoke] plugin link: ' + join(profileDir, 'node_modules', '@local', 'deepseek-design-workbench'));
 
     // 2) Boot the real web server.
     console.log('[ui-smoke] booting isolated dsh web…');
@@ -697,14 +930,14 @@ async function main() {
     const sidebarEntry = await waitFor(async () => {
       return cdp.evaluate(`(() => {
         const buttons = Array.from(document.querySelectorAll('button[aria-label]'));
-        const entry = buttons.find((button) => button.getAttribute('aria-label') === 'DeepSeekDesign');
+        const entry = buttons.find((button) => button.getAttribute('aria-label') === 'DeepSeek Design');
         if (entry === undefined) return null;
         if (document.querySelector('.dsd-overlay') !== null) return 'already-open';
         const text = (document.body?.innerText ?? '');
         return { label: entry.getAttribute('aria-label'), text, href: location.href };
       })()`);
-    }, 'DeepSeekDesign sidebar entry', APP_READY_TIMEOUT_MS, 300);
-    pass('real app booted and the DeepSeekDesign sidebar entry exists', 'href=' + sidebarEntry.href);
+    }, 'DeepSeek Design sidebar entry', APP_READY_TIMEOUT_MS, 300);
+    pass('real app booted and the DeepSeek Design sidebar entry exists', 'href=' + sidebarEntry.href);
 
     // 5) Dismiss the shipped first-run "preview notice" modal: its mask sits above
     // the app and would swallow every trusted click. Click its Continue button
@@ -724,7 +957,7 @@ async function main() {
     // animation, so "mask element exists" is not the right signal: probe hit-testing at
     // the sidebar entry and the notice copy instead.
     const noticeDismissed = `(() => {
-      const sidebar = document.querySelector('button[aria-label="DeepSeekDesign"]');
+      const sidebar = document.querySelector('button[aria-label="DeepSeek Design"]');
       const rect = sidebar === null ? null : sidebar.getBoundingClientRect();
       const hit = rect === null ? null : document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
       const body = document.body?.innerText ?? '';
@@ -770,14 +1003,14 @@ async function main() {
     // 6) Open the workbench. A trusted CDP click is preferred; if anything still
     // swallows the hit target, fall back to the DOM click path the plugin's React
     // handler accepts (same handler, synthetic event).
-    const sidebarHit = await cdp.clickAtSelector('button[aria-label="DeepSeekDesign"]');
+    const sidebarHit = await cdp.clickAtSelector('button[aria-label="DeepSeek Design"]');
     let openPath = 'trusted click';
     try {
       await waitFor(async () => cdp.evaluate(`document.querySelector('.dsd-overlay') !== null`), 'workbench overlay (trusted)', 4000);
     } catch {
       const hitNote = sidebarHit.hit === undefined ? '' : ' hit=' + brief(sidebarHit.hit, 160);
       await cdp.evaluate(`(() => {
-        const entry = document.querySelector('button[aria-label="DeepSeekDesign"]');
+        const entry = document.querySelector('button[aria-label="DeepSeek Design"]');
         if (entry !== null) entry.click();
       })()`);
       openPath = 'synthetic click after blocked hit' + hitNote;
@@ -811,6 +1044,113 @@ async function main() {
     } else {
       fail('the workbench overlay is a modal dialog and the covered app is inert', brief(modalSemantics));
     }
+
+    // 6c) V1.1 appearance. The isolated instance keeps the default `system`
+    // appearance preference and headless Chromium reports a light color scheme,
+    // so the light palette is active. The Harness ui-theme service resolves the
+    // system preference from matchMedia and marks the live document with
+    // body[data-ds-dark-theme]; the workbench follows that marker.
+    const lightTheme = await pageThemeState(cdp);
+    const lightThemeOk = lightTheme !== null
+      && lightTheme.rootPresent === true
+      && lightTheme.bg === 'rgb(251, 251, 252)'
+      && lightTheme.bgToken === '#fbfbfc'
+      && lightTheme.colorScheme === 'light'
+      && lightTheme.bodyDark === false
+      && lightTheme.prefersDark === false;
+    if (lightThemeOk) {
+      pass('theme: the workbench starts on the Harness light appearance (system preference, headless light)', brief(lightTheme));
+    } else {
+      fail('theme: the workbench starts on the Harness light appearance (system preference, headless light)', brief(lightTheme));
+    }
+    // Mark the live document: the palette switch below must be a CSS/DOM state
+    // change in this same document, not a page reload.
+    const themeMarker = await cdp.evaluate(`(() => {
+      const root = document.querySelector('.dsd-root');
+      if (root !== null) root.setAttribute('data-dsd-theme-probe', 'live');
+      window.__dsdThemeMarker = {
+        at: Date.now(),
+        nav: performance.getEntriesByType('navigation').length,
+        href: location.href,
+        bg: getComputedStyle(root).backgroundColor,
+      };
+      return window.__dsdThemeMarker;
+    })()`);
+
+    // Emulate the OS dark preference; the Harness theme service must flip the
+    // document attribute and the workbench must swap its palette.
+    await cdp.send('Emulation.setEmulatedMedia', {
+      media: 'screen',
+      features: [{ name: 'prefers-color-scheme', value: 'dark' }],
+    });
+    let darkTheme = null;
+    let darkThemeError = '';
+    try {
+      darkTheme = await waitFor(async () => {
+        const state = await pageThemeState(cdp);
+        return state !== null && state.bodyDark === true && state.bg === 'rgb(21, 21, 23)' ? state : null;
+      }, 'dark appearance via prefers-color-scheme', 6000);
+    } catch (error) {
+      darkThemeError = String(error?.message ?? error);
+      darkTheme = await pageThemeState(cdp);
+    }
+    const darkThemeOk = darkTheme !== null
+      && darkTheme.bodyDark === true
+      && darkTheme.bg === 'rgb(21, 21, 23)'
+      && darkTheme.bgToken === '#151517'
+      && darkTheme.colorScheme === 'dark'
+      && darkTheme.topbarBg !== lightTheme.topbarBg
+      && darkTheme.timelineBg !== lightTheme.timelineBg
+      && darkTheme.rootProbe === 'live'
+      && darkTheme.marker !== null
+      && darkTheme.marker.at === themeMarker.at
+      && darkTheme.navCount === themeMarker.nav
+      && darkTheme.href === themeMarker.href;
+    if (darkThemeOk) {
+      pass('theme: prefers-color-scheme dark switches the workbench to the dark palette without reloading',
+        brief(darkTheme) + ' surfaces=' + brief({ topbar: [lightTheme.topbarBg, darkTheme.topbarBg], timeline: [lightTheme.timelineBg, darkTheme.timelineBg] }));
+    } else {
+      fail('theme: prefers-color-scheme dark switches the workbench to the dark palette without reloading',
+        brief({ darkTheme, darkThemeError, lightTheme }));
+    }
+
+    // Emulate light again: the attribute must clear and the light palette return
+    // in the same document.
+    await cdp.send('Emulation.setEmulatedMedia', {
+      media: 'screen',
+      features: [{ name: 'prefers-color-scheme', value: 'light' }],
+    });
+    let restoredTheme = null;
+    let restoredThemeError = '';
+    try {
+      restoredTheme = await waitFor(async () => {
+        const state = await pageThemeState(cdp);
+        return state !== null && state.bodyDark === false && state.bg === 'rgb(251, 251, 252)' ? state : null;
+      }, 'light appearance restored via prefers-color-scheme', 6000);
+    } catch (error) {
+      restoredThemeError = String(error?.message ?? error);
+      restoredTheme = await pageThemeState(cdp);
+    }
+    const restoredThemeOk = restoredTheme !== null
+      && restoredTheme.bodyDark === false
+      && restoredTheme.bg === 'rgb(251, 251, 252)'
+      && restoredTheme.bgToken === '#fbfbfc'
+      && restoredTheme.colorScheme === 'light'
+      && restoredTheme.topbarBg === lightTheme.topbarBg
+      && restoredTheme.timelineBg === lightTheme.timelineBg
+      && restoredTheme.rootProbe === 'live'
+      && restoredTheme.marker !== null
+      && restoredTheme.marker.at === themeMarker.at
+      && restoredTheme.navCount === themeMarker.nav
+      && restoredTheme.href === themeMarker.href;
+    if (restoredThemeOk) {
+      pass('theme: returning to the light preference restores the light palette without reloading', brief(restoredTheme));
+    } else {
+      fail('theme: returning to the light preference restores the light palette without reloading',
+        brief({ restoredTheme, restoredThemeError, lightTheme }));
+    }
+    // Drop the emulation override so later checks run with the real environment.
+    await cdp.send('Emulation.setEmulatedMedia', { media: '', features: [] });
 
     // 7) Import two generated files by dropping them on the asset library.
     const generated = await pageMakeMediaFiles(cdp);
@@ -847,6 +1187,144 @@ async function main() {
     if (audioDrop.ok !== true) throw new Error('audio lane drop failed: ' + brief(audioDrop));
     await waitFor(async () => cdp.evaluate(`document.querySelectorAll('.dsd-lane-audio .dsd-clip').length >= 1`), 'audio clip', 10_000);
     pass('dropping the audio card on the audio lane creates an audio clip');
+
+    // 9a) V1.1 conversation timeline bridge (real GUI, no model call).
+    // The browser half publishes a bounded project/timeline mirror to the Host
+    // (full snapshot on revision/selection/project/editing changes plus an 8 s
+    // heartbeat) and applies the commands the Host `deepseek_design_edit_timeline`
+    // tool queues. Step 1 proves the real Host route answers a full snapshot with
+    // 2xx; step 2 installs a page-side fetch wrapper that serves ONE crafted
+    // command for a later full sync and records the parsed ack.
+    const bridgeInstall = await pageInstallBridgeWrapper(cdp);
+    if (bridgeInstall === null || bridgeInstall.installed !== true) {
+      throw new Error('bridge: the page-side fetch wrapper could not be installed: ' + brief(bridgeInstall));
+    }
+    const clipBefore = await pageVideoClip(cdp);
+    if (clipBefore === null) throw new Error('bridge: the video clip disappeared before the bridge check');
+    await cdp.evaluate(`(() => { window.__dsdSmokeClipId = ${JSON.stringify(clipBefore.id)}; return true; })()`);
+
+    // The bridge's full snapshot arrives on the 8 s heartbeat when the timeline is
+    // idle; capture the next one that the real Host answers with 2xx.
+    let observedSync = null;
+    let observedSyncError = '';
+    try {
+      observedSync = await waitFor(async () => {
+        const state = await pageBridgeState(cdp);
+        if (state === null) return null;
+        const full = state.syncs.filter((entry) => entry.full
+          && typeof entry.status === 'number' && entry.status >= 200 && entry.status < 300).pop();
+        return full === undefined ? null : full;
+      }, 'full timeline/sync answered with 2xx', 11000);
+    } catch (error) {
+      observedSyncError = String(error?.message ?? error);
+    }
+    const observedSyncOk = observedSync !== null
+      && Number.isInteger(observedSync.revision)
+      && typeof observedSync.sessionId === 'string' && observedSync.sessionId.length > 0
+      && observedSync.videoCount >= 1
+      && observedSync.status >= 200 && observedSync.status < 300;
+    if (observedSyncOk) {
+      pass('bridge: the real Host bridge receives a full timeline/sync snapshot and answers 2xx', brief(observedSync));
+    } else {
+      fail('bridge: the real Host bridge receives a full timeline/sync snapshot and answers 2xx',
+        brief({ observedSync, observedSyncError, state: await pageBridgeState(cdp) }));
+    }
+
+    // Arm the wrapper for exactly one crafted command based on that snapshot
+    // revision. A stale in-flight request with an older revision is forwarded.
+    const bridgeArmed = await cdp.evaluate(`(() => {
+      const bridge = window.__dsdSmokeBridge;
+      const full = bridge.syncs.filter((entry) => entry.full && typeof entry.status === 'number' && entry.status >= 200 && entry.status < 300).pop();
+      if (full === undefined) return null;
+      bridge.baseRevision = full.revision;
+      bridge.serve = true;
+      return { baseRevision: full.revision };
+    })()`);
+
+    // Nudge the clip with a real ArrowRight (a genuine UI timeline commit) so the
+    // bridge publishes a newer full snapshot, which the wrapper answers with the
+    // crafted move-to-3s command. The heartbeat full sync is the fallback trigger.
+    await cdp.evaluate(`(() => {
+      const clip = document.querySelector('.dsd-clip[data-track="video"]');
+      if (clip !== null) clip.focus();
+      return document.activeElement === clip;
+    })()`);
+    await cdp.pressKey('ArrowRight', 'ArrowRight', 39);
+    const collectBridgeOutcome = async () => {
+      const state = await pageBridgeState(cdp);
+      if (state === null || state.served === null) return null;
+      const ack = state.acks.find((entry) => entry.body?.commandId === 'cmd-ui-smoke');
+      if (ack === undefined) return null;
+      const clip = await pageVideoClip(cdp);
+      if (clip === null) return null;
+      return { state, ack, clip };
+    };
+    let bridgeOutcome = null;
+    let bridgeError = '';
+    try {
+      bridgeOutcome = await waitFor(collectBridgeOutcome, 'crafted bridge command applied', 10000);
+    } catch (error) {
+      bridgeError = String(error?.message ?? error);
+      // Fallback for a focus/keyboard delivery race: dispatch the same ArrowRight
+      // the real clip handler reads, then allow one more heartbeat.
+      await cdp.evaluate(`(() => {
+        const clip = document.querySelector('.dsd-clip[data-track="video"]');
+        if (clip !== null) clip.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true, cancelable: true }));
+      })()`);
+      bridgeOutcome = await waitFor(collectBridgeOutcome, 'crafted bridge command applied (synthetic nudge)', 10000)
+        .catch(async (fallback) => {
+          bridgeError += ' | synthetic nudge: ' + String(fallback?.message ?? fallback);
+          return null;
+        });
+    }
+    const bridgeClipOk = bridgeOutcome !== null
+      && bridgeOutcome.state.error === null
+      && bridgeOutcome.state.served !== null
+      && bridgeOutcome.state.served.clipId === clipBefore.id
+      && bridgeOutcome.clip.id === clipBefore.id
+      && Number.isFinite(bridgeOutcome.clip.leftPercent)
+      && bridgeOutcome.clip.leftPercent >= 5
+      && Math.abs(bridgeOutcome.clip.leftPercent - 10) <= 0.6;
+    if (bridgeClipOk) {
+      pass('bridge: a conversation edit command moves the real timeline clip to 3 s',
+        'clip=' + bridgeOutcome.clip.id + ' before=' + clipBefore.left + ' after=' + bridgeOutcome.clip.left
+        + ' served=' + brief(bridgeOutcome.state.served) + ' nudge=' + (bridgeError === '' ? 'trusted' : bridgeError));
+    } else {
+      fail('bridge: a conversation edit command moves the real timeline clip to 3 s',
+        brief({ bridgeError, clipBefore, outcome: bridgeOutcome === null ? null : { clip: bridgeOutcome.clip, served: bridgeOutcome.state.served, error: bridgeOutcome.state.error, syncs: bridgeOutcome.state.syncs.slice(-6) } }));
+    }
+
+    // Restore the real fetch before the remaining checks (the wrapper must not leak
+    // into the WebAudio/export/error steps) and drop the temporary focus so the
+    // remaining keyboard checks run from the same focus state as before this block.
+    const fetchRestored = await pageRestoreFetch(cdp);
+    await cdp.evaluate(`(() => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active !== document.body) active.blur();
+      return document.activeElement === document.body;
+    })()`);
+    const servedRevision = bridgeOutcome === null || bridgeOutcome.state.served === null ? null : bridgeOutcome.state.served.revision;
+    const ackBody = bridgeOutcome === null ? null : bridgeOutcome.ack.body;
+    const bridgeAckOk = bridgeOutcome !== null
+      && ackBody !== null
+      && ackBody.ok === true
+      && ackBody.commandId === 'cmd-ui-smoke'
+      && ackBody.error === ''
+      && Number.isInteger(ackBody.revision)
+      && servedRevision !== null
+      && ackBody.revision > servedRevision
+      && bridgeOutcome.ack.status >= 200 && bridgeOutcome.ack.status < 300
+      && Array.isArray(ackBody.timeline?.video)
+      && ackBody.timeline.video.length >= 1
+      && ackBody.timeline.video[0].start === 3
+      && fetchRestored.restored === true;
+    if (bridgeAckOk) {
+      pass('bridge: the workbench acknowledges the edit with ok:true and a newer revision',
+        'ack=' + brief({ commandId: ackBody.commandId, ok: ackBody.ok, revision: ackBody.revision, servedRevision, start: ackBody.timeline.video[0].start, status: bridgeOutcome.ack.status }) + ' wrapperRestored=' + String(fetchRestored.restored));
+    } else {
+      fail('bridge: the workbench acknowledges the edit with ok:true and a newer revision',
+        brief({ ack: ackBody, servedRevision, ackStatus: bridgeOutcome?.ack?.status ?? null, fetchRestored }));
+    }
 
     // 9b) Maximize the preview (V0.9.6). The conversation column must be hidden
     // and the stage/canvas must keep a real size, otherwise the maximized

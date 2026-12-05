@@ -9,7 +9,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CLIENT = readFileSync(join(ROOT, 'deepseek-design-plugin', 'client.js'), 'utf8');
 const ICON = readFileSync(join(ROOT, 'deepseek-design-plugin', 'icon.png'));
 
-test('sidebar panel glyph uses the inlined DeepSeek Harness app icon', () => {
+test('sidebar panel glyph uses the bundled DeepSeekDesign icon', () => {
   const match = CLIENT.match(/const APP_ICON_DATA_URL = 'data:image\/png;base64,([A-Za-z0-9+/=]+)';/);
   assert.ok(match, 'sidebar icon data URL is missing');
   const bytes = Buffer.from(match[1], 'base64');
@@ -58,15 +58,415 @@ test('asset library uses the approved title, default dropdown, and no empty modu
   assert.doesNotMatch(CLIENT, /assets\.empty/);
 });
 
-test('workbench stays on a fixed dark palette aligned to the Harness theme', () => {
-  assert.match(CLIENT, /--dsd-bg: #151517;/);
-  assert.match(CLIENT, /--dsd-panel: #1b1b1c;/);
-  assert.match(CLIENT, /--dsd-previewbar-bg: #232324;/);
-  assert.match(CLIENT, /--dsd-text: #f9fafb;/);
-  assert.match(CLIENT, /--dsd-blue: #5686fe;/);
-  assert.match(CLIENT, /color-scheme: dark;/);
-  assert.doesNotMatch(CLIENT, /var\(--dsw-[^)]+\)/);
+// ---- V1.1 theme: two palettes driven by the Harness appearance -------------
+
+function cssSource() {
+  const start = CLIENT.indexOf('const CSS_BASE = `');
+  const end = CLIENT.indexOf('const CSS = [CSS_BASE');
+  assert.ok(start >= 0 && end > start, 'the workbench style strings are missing');
+  return CLIENT.slice(start, end)
+    .replace(/^ *const CSS_[A-Z]+ = `$/gm, '')
+    .replace(/^ *`;$/gm, '');
+}
+
+function paletteBlock(css, selector) {
+  const start = css.indexOf(selector);
+  assert.ok(start >= 0, `palette block is missing: ${selector}`);
+  const bodyStart = css.indexOf('{', start) + 1;
+  const bodyEnd = css.indexOf('\n      }', bodyStart);
+  assert.ok(bodyEnd > bodyStart, `palette block is unterminated: ${selector}`);
+  const body = css.slice(bodyStart, bodyEnd);
+  const vars = {};
+  for (const match of body.matchAll(/(--dsd-[\w-]+)\s*:\s*([^;]+);/g)) vars[match[1]] = match[2].trim();
+  return { body, vars };
+}
+
+function stripPalettes(css) {
+  const lightStart = css.indexOf('.dsd-root {');
+  assert.ok(lightStart >= 0, 'the light palette block is missing');
+  const lightEnd = css.indexOf('\n      }', lightStart) + '\n      }'.length;
+  const darkStart = css.indexOf('body[data-ds-dark-theme] .dsd-root {', lightEnd);
+  assert.ok(darkStart > lightEnd, 'the dark palette block is missing');
+  const darkEnd = css.indexOf('\n      }', darkStart) + '\n      }'.length;
+  return css.slice(0, lightStart) + css.slice(lightEnd, darkStart) + css.slice(darkEnd);
+}
+
+function parseCssColor(value) {
+  const text = String(value).trim();
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text);
+  if (hex !== null) {
+    const digits = hex[1].length === 3 ? [...hex[1]].map((digit) => digit + digit).join('') : hex[1];
+    return {
+      r: parseInt(digits.slice(0, 2), 16),
+      g: parseInt(digits.slice(2, 4), 16),
+      b: parseInt(digits.slice(4, 6), 16),
+      a: 1,
+    };
+  }
+  const rgba = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+)\s*)?\)$/i.exec(text);
+  if (rgba !== null) {
+    return {
+      r: Number(rgba[1]),
+      g: Number(rgba[2]),
+      b: Number(rgba[3]),
+      a: rgba[4] === undefined ? 1 : Number(rgba[4]),
+    };
+  }
+  return null;
+}
+
+function rgbTriplet(value) {
+  const match = /^\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*$/.exec(String(value));
+  assert.ok(match !== null, `not an rgb triplet: ${value}`);
+  return { r: Number(match[1]), g: Number(match[2]), b: Number(match[3]), a: 1 };
+}
+
+function relativeLuminance(color) {
+  const channel = (value) => {
+    const c = value / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
+}
+
+function contrastRatio(a, b) {
+  const first = relativeLuminance(a);
+  const second = relativeLuminance(b);
+  const high = Math.max(first, second);
+  const low = Math.min(first, second);
+  return (high + 0.05) / (low + 0.05);
+}
+
+function composite(fg, bg) {
+  const alpha = fg.a ?? 1;
+  return {
+    r: Math.round(fg.r * alpha + bg.r * (1 - alpha)),
+    g: Math.round(fg.g * alpha + bg.g * (1 - alpha)),
+    b: Math.round(fg.b * alpha + bg.b * (1 - alpha)),
+    a: 1,
+  };
+}
+
+function alphaTokenOver(vars, token, baseToken) {
+  const fg = parseCssColor(vars[token]);
+  const bg = parseCssColor(vars[baseToken]);
+  assert.ok(fg !== null && bg !== null, `cannot composite ${token} over ${baseToken}`);
+  return composite(fg, bg);
+}
+
+const ORIGINAL_THEME_TOKENS = [
+  ['--dsd-bg', '#fbfbfc', '#151517'],
+  ['--dsd-bg-deep', '#f2f3f5', '#0f1115'],
+  ['--dsd-panel', '#ffffff', '#1b1b1c'],
+  ['--dsd-panel-2', '#f5f6f8', '#232324'],
+  ['--dsd-raised', '#eceef1', '#2c2c2e'],
+  ['--dsd-glass', 'rgba(255, 255, 255, 0.96)', 'rgba(35, 35, 36, 0.96)'],
+  ['--dsd-line', 'rgba(0, 0, 0, 0.06)', 'rgba(255, 255, 255, 0.059)'],
+  ['--dsd-line-strong', 'rgba(0, 0, 0, 0.15)', 'rgba(255, 255, 255, 0.16)'],
+  ['--dsd-text', '#17191c', '#f9fafb'],
+  ['--dsd-text-2', '#4b5057', '#cfd3d6'],
+  ['--dsd-text-3', '#666c74', '#adb2b8'],
+  ['--dsd-blue', '#3f6fe4', '#5686fe'],
+  ['--dsd-blue-light', '#2f5fd8', '#7aaaff'],
+  ['--dsd-blue-soft', 'color-mix(in srgb, var(--dsd-blue) 16%, transparent)', 'color-mix(in srgb, var(--dsd-blue) 16%, transparent)'],
+  ['--dsd-green', '#13804a', '#22c55e'],
+  ['--dsd-red', '#c8393f', '#f25a5a'],
+  ['--dsd-warn', '#a05f07', '#f59e0b'],
+  ['--dsd-radius-xl', '14px', '14px'],
+  ['--dsd-radius-lg', '12px', '12px'],
+  ['--dsd-radius-md', '10px', '10px'],
+  ['--dsd-radius-sm', '8px', '8px'],
+  ['--dsd-topbar-h', '56px', '56px'],
+  ['--dsd-assets-w', 'clamp(220px, 17%, 280px)', 'clamp(220px, 17%, 280px)'],
+  ['--dsd-chat-w', 'clamp(340px, 31%, 440px)', 'clamp(340px, 31%, 440px)'],
+  ['--dsd-timeline-h', '292px', '292px'],
+  ['--dsd-previewbar-h', '42px', '42px'],
+  ['--dsd-previewbar-bg', '#f5f6f8', '#232324'],
+];
+
+// Semantic chrome tokens introduced by the light/dark split; both palettes must define each one.
+const SEMANTIC_THEME_TOKENS = [
+  '--dsd-ink-rgb',
+  '--dsd-divider',
+  '--dsd-blue-rgb',
+  '--dsd-blue-light-rgb',
+  '--dsd-green-rgb',
+  '--dsd-red-rgb',
+  '--dsd-warn-soft-rgb',
+  '--dsd-scroll-thumb',
+  '--dsd-scroll-thumb-hover',
+  '--dsd-selection-ink',
+  '--dsd-hover-ink',
+  '--dsd-shadow-1',
+  '--dsd-shadow-2',
+  '--dsd-shadow-3',
+  '--dsd-media-shadow',
+  '--dsd-clip-label-shadow',
+  '--dsd-primary-ink',
+  '--dsd-primary-ink-soft',
+  '--dsd-primary-ink-hover',
+  '--dsd-primary-fill-a',
+  '--dsd-primary-fill-b',
+  '--dsd-primary-glow',
+  '--dsd-danger-ink',
+  '--dsd-danger-ink-soft',
+  '--dsd-danger-icon',
+  '--dsd-danger-icon-hover',
+  '--dsd-success-ink',
+  '--dsd-warn-ink',
+  '--dsd-muted-ink',
+  '--dsd-muted-ink-2',
+  '--dsd-lane-icon',
+  '--dsd-audio-ink',
+  '--dsd-blue-ink-soft',
+  '--dsd-blue-ink',
+  '--dsd-blue-soft-ink',
+  '--dsd-blue-soft-ink-hover',
+  '--dsd-badge-ink',
+  '--dsd-importbusy-ink',
+  '--dsd-importbusy-bg',
+  '--dsd-dropmask-ink',
+  '--dsd-dropmask-bg',
+  '--dsd-chat-dropmask-bg',
+  '--dsd-missing-ink',
+  '--dsd-thumb-bg',
+  '--dsd-media-ink',
+  '--dsd-media-ink-muted',
+  '--dsd-media-ink-soft',
+  '--dsd-media-badge-ink',
+  '--dsd-media-badge-bg',
+  '--dsd-media-chip-bg',
+  '--dsd-media-control-bg',
+  '--dsd-media-caption-bg',
+  '--dsd-media-danger-bg',
+  '--dsd-clip-bg',
+  '--dsd-clip-video-bg',
+  '--dsd-clip-thumb-bg',
+  '--dsd-clip-ink',
+  '--dsd-clip-duration-ink',
+  '--dsd-clip-label-fade',
+  '--dsd-clip-video-fade',
+  '--dsd-clip-audio-bg',
+  '--dsd-clip-linked-bg',
+  '--dsd-clip-music-bg',
+  '--dsd-clip-wave-audio',
+  '--dsd-clip-wave-audio-linked',
+  '--dsd-clip-wave-music',
+  '--dsd-clip-selected-line',
+  '--dsd-trim-handle',
+  '--dsd-trim-handle-hover',
+  '--dsd-trim-handle-ring',
+  '--dsd-playhead',
+  '--dsd-playhead-glow',
+  '--dsd-playhead-ring',
+  '--dsd-transport-bg',
+  '--dsd-popover-bg',
+  '--dsd-toast-bg',
+  '--dsd-toast-ink',
+  '--dsd-drawer-scrim',
+  '--dsd-progress-a',
+  '--dsd-progress-b',
+  '--dsd-progress-glow',
+  '--dsd-range-track',
+  '--dsd-range-thumb-bg',
+  '--dsd-range-thumb-line',
+  '--dsd-toggle-track',
+  '--dsd-toggle-knob',
+  '--dsd-toggle-knob-on',
+  '--dsd-wave-audio',
+];
+
+test('workbench follows the Harness appearance with light and dark palettes', () => {
+  const css = cssSource();
+  const light = paletteBlock(css, '.dsd-root {');
+  const dark = paletteBlock(css, 'body[data-ds-dark-theme] .dsd-root {');
+  assert.match(css, /body\[data-ds-dark-theme\] \.dsd-root \{/, 'the dark palette must be driven by the Host body attribute');
+  assert.match(light.body, /color-scheme:\s*light;/, 'the default palette must advertise the light color-scheme');
+  assert.match(dark.body, /color-scheme:\s*dark;/, 'the dark override must advertise the dark color-scheme');
+  // The dark scheme may only come from the body attribute override: the bare .dsd-root block must stay light.
+  assert.doesNotMatch(light.body, /color-scheme:\s*dark/, 'the bare .dsd-root block must not request the dark color-scheme');
+  assert.doesNotMatch(dark.body, /color-scheme:\s*light/, 'the dark palette must not request the light color-scheme');
+  assert.doesNotMatch(stripPalettes(css), /color-scheme:/, 'color-scheme must be declared only inside the two palette blocks');
+  // CSS-only: the Harness Appearance setting (light/dark/system) is the single preference owner.
   assert.doesNotMatch(CLIENT, /prefers-color-scheme/);
+  assert.doesNotMatch(CLIENT, /matchMedia/);
+  assert.doesNotMatch(CLIENT, /data-dsd-theme/);
+  assert.doesNotMatch(CLIENT, /var\(--dsw-[^)]+\)/);
+  // Every one of the 27 original tokens exists in both palettes, with the exact V1.0.0 dark look preserved.
+  for (const [name, lightValue, darkValue] of ORIGINAL_THEME_TOKENS) {
+    assert.equal(light.vars[name], lightValue, `${name} light value`);
+    assert.equal(dark.vars[name], darkValue, `${name} dark value`);
+  }
+  // Every semantic chrome token is defined in both palettes: no token can fall back to the light value in dark mode.
+  assert.deepEqual(Object.keys(light.vars).sort(), Object.keys(dark.vars).sort(), 'both palettes must define the same token set');
+  for (const name of SEMANTIC_THEME_TOKENS) {
+    assert.ok(name in light.vars, `${name} missing from the light palette`);
+    assert.ok(name in dark.vars, `${name} missing from the dark palette`);
+  }
+  const expectedTokens = ORIGINAL_THEME_TOKENS.length + SEMANTIC_THEME_TOKENS.length;
+  assert.equal(Object.keys(light.vars).length, expectedTokens, 'palette token set drifted from the documented tables');
+});
+
+test('workbench chrome colours come from the two palettes, never from literals', () => {
+  const css = cssSource();
+  const chrome = stripPalettes(css);
+  assert.ok(chrome.length > 2000, 'CSS extraction failed');
+  assert.doesNotMatch(chrome, /#[0-9a-fA-F]{3,8}\b/, 'hardcoded hex colour outside the two palette blocks');
+  assert.doesNotMatch(chrome, /\brgba?\(\s*\d/, 'hardcoded rgb()/rgba() colour outside the two palette blocks');
+  // Canvas scene painting is generated artwork and must stay theme-independent.
+  assert.match(CLIENT, /gradient\.addColorStop\(0, '#07090d'\)/, 'canvas content colours must not be themed');
+  assert.match(CLIENT, /'#05070a'/, 'canvas content colours must not be themed');
+  // Inline React styles must use tokens or currentColor too. BUG-12 (the timeline toolbar divider was an
+  // rgba(255,255,255,.08) inline style, invisible in light mode) is the regression this check locks.
+  assert.match(CLIENT, /background: 'var\(--dsd-divider\)'/, 'the timeline toolbar divider must use the divider token');
+  assert.doesNotMatch(CLIENT,
+    /(?:background|backgroundColor|border|borderColor|color|boxShadow|outline|fill|stroke)\s*:\s*'[^']*(?:rgba?\(\s*\d|#[0-9a-fA-F]{3,8})/,
+    'inline style carries a literal chrome colour');
+  assert.doesNotMatch(CLIENT, /style: \{[^\n]*rgba\(255,\s*255,\s*255/, 'inline style keeps a literal white overlay');
+  // The Host-conversation tool rows render outside .dsd-root, so they follow currentColor instead of --dsd-* tokens.
+  assert.doesNotMatch(CLIENT, /rgba\(127,\s*127,\s*127/, 'neutral tool-row borders must not stay literal');
+  assert.match(CLIENT, /color-mix\(in srgb, currentColor 28%, transparent\)/, 'tool-row chrome must follow the surround theme');
+  assert.match(CLIENT, /color-mix\(in srgb, currentColor 8%, transparent\)/, 'tool-row background must follow the surround theme');
+});
+
+test('both workbench palettes meet WCAG AA contrast for text and UI chrome', () => {
+  const css = cssSource();
+  const palettes = {
+    light: paletteBlock(css, '.dsd-root {').vars,
+    dark: paletteBlock(css, 'body[data-ds-dark-theme] .dsd-root {').vars,
+  };
+  const textPairs = [
+    ['--dsd-text', '--dsd-bg'],
+    ['--dsd-text', '--dsd-bg-deep'],
+    ['--dsd-text', '--dsd-panel'],
+    ['--dsd-text', '--dsd-panel-2'],
+    ['--dsd-text', '--dsd-raised'],
+    ['--dsd-text', '--dsd-previewbar-bg'],
+    ['--dsd-text-2', '--dsd-bg'],
+    ['--dsd-text-2', '--dsd-panel'],
+    ['--dsd-text-2', '--dsd-panel-2'],
+    ['--dsd-text-3', '--dsd-bg'],
+    ['--dsd-text-3', '--dsd-bg-deep'],
+    ['--dsd-text-3', '--dsd-panel'],
+    ['--dsd-text-3', '--dsd-panel-2'],
+    ['--dsd-blue-light', '--dsd-bg'],
+    ['--dsd-blue-light', '--dsd-panel'],
+    ['--dsd-blue-light', '--dsd-panel-2'],
+    ['--dsd-green', '--dsd-bg'],
+    ['--dsd-green', '--dsd-panel'],
+    ['--dsd-green', '--dsd-panel-2'],
+    ['--dsd-red', '--dsd-bg'],
+    ['--dsd-red', '--dsd-panel'],
+    ['--dsd-red', '--dsd-panel-2'],
+    ['--dsd-warn', '--dsd-bg'],
+    ['--dsd-warn', '--dsd-panel'],
+    ['--dsd-warn', '--dsd-panel-2'],
+    ['--dsd-primary-ink-soft', '--dsd-panel-2'],
+    ['--dsd-primary-ink-hover', '--dsd-panel-2'],
+    ['--dsd-danger-ink', '--dsd-panel-2'],
+    ['--dsd-danger-ink-soft', '--dsd-panel-2'],
+    ['--dsd-success-ink', '--dsd-panel-2'],
+    ['--dsd-warn-ink', '--dsd-panel-2'],
+    ['--dsd-muted-ink', '--dsd-panel'],
+    ['--dsd-muted-ink-2', '--dsd-panel-2'],
+    ['--dsd-blue-ink-soft', '--dsd-panel-2'],
+    ['--dsd-blue-ink', '--dsd-panel-2'],
+    ['--dsd-blue-soft-ink', '--dsd-panel-2'],
+    ['--dsd-badge-ink', '--dsd-panel-2'],
+    ['--dsd-audio-ink', '--dsd-panel-2'],
+    ['--dsd-clip-ink', '--dsd-clip-bg'],
+  ];
+  const alphaTextPairs = [
+    ['--dsd-importbusy-ink', '--dsd-importbusy-bg', '--dsd-panel'],
+    ['--dsd-dropmask-ink', '--dsd-dropmask-bg', '--dsd-bg'],
+    ['--dsd-toast-ink', '--dsd-toast-bg', '--dsd-bg'],
+  ];
+  const uiPairs = [
+    ['--dsd-blue', '--dsd-bg'],
+    ['--dsd-blue', '--dsd-panel'],
+    ['--dsd-danger-icon', '--dsd-panel-2'],
+    ['--dsd-lane-icon', '--dsd-panel-2'],
+    ['--dsd-playhead', '--dsd-panel-2'],
+  ];
+  for (const [mode, vars] of Object.entries(palettes)) {
+    for (const [fgToken, bgToken] of textPairs) {
+      const fg = parseCssColor(vars[fgToken]);
+      const bg = parseCssColor(vars[bgToken]);
+      assert.ok(fg !== null && bg !== null, `${mode}: ${fgToken} or ${bgToken} is not a solid colour`);
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(ratio >= 4.5, `${mode}: ${fgToken} on ${bgToken} is ${ratio.toFixed(2)}:1 (AA text needs 4.5:1)`);
+    }
+    for (const [fgToken, surfaceToken, baseToken] of alphaTextPairs) {
+      const fg = parseCssColor(vars[fgToken]);
+      assert.ok(fg !== null, `${mode}: ${fgToken} is not a solid colour`);
+      const ratio = contrastRatio(fg, alphaTokenOver(vars, surfaceToken, baseToken));
+      assert.ok(ratio >= 4.5, `${mode}: ${fgToken} on ${surfaceToken} is ${ratio.toFixed(2)}:1 (AA text needs 4.5:1)`);
+    }
+    for (const [fgToken, bgToken] of uiPairs) {
+      const fg = parseCssColor(vars[fgToken]);
+      const bg = parseCssColor(vars[bgToken]);
+      assert.ok(fg !== null && bg !== null, `${mode}: ${fgToken} or ${bgToken} is not a solid colour`);
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(ratio >= 3, `${mode}: ${fgToken} on ${bgToken} is ${ratio.toFixed(2)}:1 (UI accent needs 3:1)`);
+    }
+    const dangerFill = composite({ ...rgbTriplet(vars['--dsd-red-rgb']), a: 0.15 }, parseCssColor(vars['--dsd-panel-2']));
+    const dangerHover = contrastRatio(parseCssColor(vars['--dsd-danger-ink']), dangerFill);
+    assert.ok(dangerHover >= 4.5, `${mode}: danger hover ink is ${dangerHover.toFixed(2)}:1`);
+    const selectionFill = composite({ ...rgbTriplet(vars['--dsd-blue-rgb']), a: 0.35 }, parseCssColor(vars['--dsd-bg']));
+    const selection = contrastRatio(parseCssColor(vars['--dsd-selection-ink']), selectionFill);
+    assert.ok(selection >= 3, `${mode}: selection ink is ${selection.toFixed(2)}:1`);
+    const primary = contrastRatio(parseCssColor(vars['--dsd-primary-ink']), parseCssColor(vars['--dsd-primary-fill-b']));
+    assert.ok(primary >= 3, `${mode}: primary button ink is ${primary.toFixed(2)}:1`);
+    // Clip waveforms, trim handles and export progress are graphics that must stay
+    // distinguishable from their own surfaces (WCAG non-text contrast, 3:1).
+    for (const [waveToken, clipToken] of [
+      ['--dsd-clip-wave-audio', '--dsd-clip-audio-bg'],
+      ['--dsd-clip-wave-audio-linked', '--dsd-clip-linked-bg'],
+      ['--dsd-clip-wave-music', '--dsd-clip-music-bg'],
+    ]) {
+      const clipSurface = alphaTokenOver(vars, clipToken, '--dsd-panel-2');
+      const wave = composite(parseCssColor(vars[waveToken]), clipSurface);
+      const ratio = contrastRatio(wave, clipSurface);
+      assert.ok(ratio >= 3, `${mode}: ${waveToken} on ${clipToken} is ${ratio.toFixed(2)}:1 (waveform needs 3:1)`);
+    }
+    const trimSurface = parseCssColor(vars['--dsd-clip-video-bg']);
+    const trim = contrastRatio(composite(parseCssColor(vars['--dsd-trim-handle']), trimSurface), trimSurface);
+    assert.ok(trim >= 3, `${mode}: trim handle is ${trim.toFixed(2)}:1 (needs 3:1)`);
+    const progressTrack = composite({ ...rgbTriplet(vars['--dsd-ink-rgb']), a: 0.08 }, parseCssColor(vars['--dsd-panel-2']));
+    for (const progressToken of ['--dsd-progress-a', '--dsd-progress-b']) {
+      const ratio = contrastRatio(parseCssColor(vars[progressToken]), progressTrack);
+      assert.ok(ratio >= 3, `${mode}: ${progressToken} on the progress track is ${ratio.toFixed(2)}:1`);
+    }
+    const mediaFill = composite(parseCssColor(vars['--dsd-clip-video-fade']), { r: 255, g: 255, b: 255, a: 1 });
+    const media = contrastRatio(parseCssColor(vars['--dsd-media-ink']), mediaFill);
+    assert.ok(media >= 4.5, `${mode}: video clip label is ${media.toFixed(2)}:1 over a bright thumbnail`);
+  }
+});
+
+test('conversation timeline editing is wired end to end', () => {
+  assert.match(CLIENT, /const TIMELINE_TOOL_NAME = 'deepseek_design_edit_timeline';/);
+  assert.match(CLIENT, /const API_PATH = '\/deepseek-design\/api';/);
+  assert.match(CLIENT, /x-dsh-design-bridge/);
+  assert.match(CLIENT, /key: TIMELINE_TOOL_NAME/);
+  assert.match(CLIENT, /function TimelineToolRow/);
+  assert.match(CLIENT, /data-tool': TIMELINE_TOOL_NAME/);
+  assert.match(CLIENT, /applyTimelineOperations,/);
+  assert.match(CLIENT, /beginTimelineInteraction/);
+  assert.match(CLIENT, /endTimelineInteraction/);
+  assert.match(CLIENT, /function applyTimelineOperations\(operations\)/);
+  assert.match(CLIENT, /pushTimelineHistory\(\);[\s\S]*?commitTimeline\(next,/);
+  assert.match(CLIENT, /timelineRevision \+= 1;/);
+  // The bridge must only run in the real browser workbench, and never in a
+  // document-less test context.
+  assert.match(CLIENT, /document\.body === null \|\| document\.body === undefined/);
+  // Timeline drags mark the store as busy so a conversation edit cannot land in
+  // the middle of a pointer gesture (stale pointerup would overwrite it).
+  assert.match(CLIENT, /store\.beginTimelineInteraction\(\)/);
+  assert.match(CLIENT, /store\.endTimelineInteraction\(\)/);
+  for (const key of ['tool.timelineTitle', 'tool.timelineEditing', 'tool.timelineReady', 'tool.timelineFailed']) {
+    const zhCount = (CLIENT.match(new RegExp("'" + key.replace('.', '\\.') + "'", 'g')) ?? []).length;
+    assert.ok(zhCount >= 2, key + ' must exist in both inline dictionaries');
+  }
 });
 
 test('preview bars align with the conversation header at 42px and stay borderless', () => {
@@ -260,9 +660,9 @@ test('assets and conversation files are draggable both ways, and final exports e
   assert.match(CLIENT, /application\/x-dsh-file/);
 });
 
-test('current conversation and DeepSeekDesign labels replace the old workbench wording', () => {
+test('current conversation and DeepSeek Design labels replace the old workbench wording', () => {
   assert.match(CLIENT, /'session\.chatTitle': '当前会话'/);
-  assert.match(CLIENT, /'session\.openWorkbench': 'DeepSeekDesign'/);
+  assert.match(CLIENT, /'session\.openWorkbench': 'DeepSeek Design'/);
   assert.doesNotMatch(CLIENT, /'session\.chatTitle': '设计会话'/);
   assert.doesNotMatch(CLIENT, /'session\.openWorkbench': '打开设计工作台'/);
   assert.match(CLIENT, /t\('session\.chatTitle'\)/);
@@ -386,4 +786,74 @@ test('V1.0.0: backup restore keeps current content safe and the Projects menu ca
   assert.match(CLIENT, /t\('project\.backupClear'\)/);
   assert.match(CLIENT, /t\('project\.backupTooLarge'\)/);
   assert.match(CLIENT, /emergencyPruneBackups\(scope\.activeId\)/);
+});
+
+// ---- V1.1 audit fixes: UI contract (BUG-08/10/11/16/20) --------------------
+
+function localeKeyCount(key) {
+  const matches = CLIENT.match(new RegExp("'" + key.replace(/\./g, '\\.') + "'", 'g')) ?? [];
+  return matches.length;
+}
+
+test('V1.1 fixes: split hint, dialog initial focus, a11y nesting, capture cleanup, missing-media export guard', () => {
+  // BUG-08: a split outside the selected clip reports a localized hint instead
+  // of silently doing nothing (the button and the `s` shortcut share this path).
+  const splitStart = CLIENT.indexOf('const handleSplit = useCallback');
+  const splitEnd = CLIENT.indexOf('const handleDelete = useCallback', splitStart);
+  assert.ok(splitStart >= 0 && splitEnd > splitStart, 'handleSplit is missing');
+  const handleSplit = CLIENT.slice(splitStart, splitEnd);
+  assert.match(handleSplit, /store\.showToast\(t\('timeline\.splitOutside'\), 'error'\)/);
+  assert.ok(localeKeyCount('timeline.splitOutside') >= 2, 'the split hint must exist in both dictionaries');
+
+  // BUG-10: the workbench dialog moves initial focus into itself; the existing
+  // focus return and Tab trap stay untouched.
+  assert.match(CLIENT, /tabIndex: -1,\s*\n\s*'aria-label': t\('panel\.label'\)/);
+  assert.match(CLIENT, /dialogRoot\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(CLIENT, /previousFocusRef\.current = document\.activeElement/);
+  assert.match(CLIENT, /if \(event\.key === 'Tab'\)/);
+
+  // BUG-11: the clip is a labelled group (never a button owning sliders) and the
+  // asset delete control is a sibling of the card button, not nested inside it.
+  const clipStart = CLIENT.indexOf('const renderClip = (clip, track) =>');
+  const clipEnd = CLIENT.indexOf('const renderLinkedAudioClip', clipStart);
+  assert.ok(clipStart >= 0 && clipEnd > clipStart, 'renderClip is missing');
+  const renderClip = CLIENT.slice(clipStart, clipEnd);
+  assert.match(renderClip, /role: 'group'/);
+  assert.doesNotMatch(renderClip, /role: 'button'/);
+  assert.match(renderClip, /role: 'slider'/);
+  assert.match(renderClip, /className: 'dsd-trim dsd-trim-start'/);
+  assert.match(renderClip, /className: 'dsd-trim dsd-trim-end'/);
+  assert.match(CLIENT, /const renderDeleteButton = \(entry, label\) => h\('button', \{/);
+  const cardStart = CLIENT.indexOf("cx('dsd-asset-card'");
+  const siblingAt = CLIENT.indexOf('renderDeleteButton(entry,', cardStart);
+  assert.ok(cardStart >= 0 && siblingAt > cardStart, 'the asset card is missing');
+  assert.doesNotMatch(CLIENT.slice(cardStart, siblingAt), /className: 'dsd-asset-delete'/,
+    'the delete button must be a sibling of the card button');
+  assert.ok((CLIENT.match(/renderDeleteButton\(entry,/g) ?? []).length >= 2,
+    'both the generation and asset cards use the sibling delete button');
+
+  // BUG-16: the export canvas capture stream is stopped on completion/cancel and
+  // the per-call job registry is bounded.
+  assert.match(CLIENT, /captureStream = stream;/);
+  assert.match(CLIENT, /for \(const track of captureStream\.getTracks\(\)\) track\.stop\(\)/);
+  assert.match(CLIENT, /const EXPORT_JOB_LIMIT = 20;/);
+  assert.match(CLIENT, /if \(exportJobs\.size > EXPORT_JOB_LIMIT\) \{/);
+  assert.match(CLIENT, /for \(const track of stream\.getVideoTracks\(\)\) \{[\s\S]{0,120}track\.stop\(\)/);
+
+  // BUG-20: clips with missing media block export instead of recording black
+  // frames, and both dictionaries explain why.
+  assert.match(CLIENT, /function missingTimelineMediaClips\(timeline, assets\)/);
+  assert.match(CLIENT, /function missingTimelineVideoClips\(timeline, assets\)/);
+  assert.match(CLIENT, /const missingVideoMedia = missingTimelineVideoClips\(state\.timeline, state\.assets\);/);
+  assert.match(CLIENT, /const canExport = hasPicture && timelineDur > 0\.05 && missingVideoMedia\.length === 0;/);
+  assert.match(CLIENT, /const exportMissingMedia = missingVideoMedia\.length > 0;/);
+  assert.match(CLIENT, /disabled: !canExport && !exportMissingMedia,/);
+  assert.match(CLIENT, /store\.showToast\(t\('export\.missingMedia'\), 'error'\)/);
+  assert.match(CLIENT, /const canExportMedia = missingVideoMedia\.length === 0;/);
+  assert.match(CLIENT, /setError\(t\('export\.missingMedia'\)\)/);
+  assert.ok(localeKeyCount('export.missingMedia') >= 2, 'the missing-media reason must exist in both dictionaries');
+
+  // BUG-15: a corrupt document surfaces a localized error.
+  assert.match(CLIENT, /showToast\(pickText\(localeIdOf\(ctx\), 'toast\.projectCorrupt'\), 'error'\)/);
+  assert.ok(localeKeyCount('toast.projectCorrupt') >= 2, 'the corrupt-document hint must exist in both dictionaries');
 });

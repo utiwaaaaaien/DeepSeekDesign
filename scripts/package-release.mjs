@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * DeepSeekDesign — release packaging.
+ * DeepSeek Design — release packaging.
  *
  * Verifies the plugin source (syntax + Node test suite), then builds a clean
  * release ZIP on the Desktop:
  *
- *   DeepSeekDesign V<version>/
+ *   DeepSeek Design V<version>/
  *     README.md
  *     RELEASE-VERIFICATION.md     (generated: environment, checks, checksums)
  *     deepseek-design-plugin/     (Host, Client, Worker, locale, docs, icon)
@@ -100,7 +100,7 @@ if (!existsSync(manifestPath)) fail(`manifest missing: ${manifestPath}`);
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
 const version = typeof manifest.version === 'string' ? manifest.version : '';
 if (!/^\d+\.\d+\.\d+$/.test(version)) fail(`package.json version is not semver: ${JSON.stringify(version)}`);
-const releaseDirName = `DeepSeekDesign V${version}`;
+const releaseDirName = `DeepSeek Design V${version}`;
 const outPath = explicitOut ? resolve(explicitOut) : join(DESKTOP, `${releaseDirName}.zip`);
 
 for (const required of ['index.js', 'client.js', 'export-worker.js', 'cordis.patch.yml', 'README.md', 'CHANGELOG.md', 'icon.png', 'locale/zh.json', 'locale/en.json']) {
@@ -186,7 +186,20 @@ const stagingRelease = join(stagingRoot, releaseDirName);
 try {
   mkdirSync(stagingRelease, { recursive: true });
   for (const name of ['README.md', 'README.en.md', 'LICENSE']) {
-    cpSync(join(ROOT, name), join(stagingRelease, name));
+    if (existsSync(join(ROOT, name))) {
+      cpSync(join(ROOT, name), join(stagingRelease, name));
+    }
+  }
+  if (existsSync(join(ROOT, 'REVIEW-SUMMARY.md'))) {
+    cpSync(join(ROOT, 'REVIEW-SUMMARY.md'), join(stagingRelease, 'REVIEW-SUMMARY.md'));
+  }
+  // Review reports are part of the reviewed-release evidence (not the plugin).
+  if (existsSync(join(ROOT, 'review'))) {
+    mkdirSync(join(stagingRelease, 'review'), { recursive: true });
+    for (const name of readdirSync(join(ROOT, 'review'))) {
+      if (!name.endsWith('.md')) continue;
+      cpSync(join(ROOT, 'review', name), join(stagingRelease, 'review', name));
+    }
   }
   cpSync(PLUGIN_DIR, join(stagingRelease, 'deepseek-design-plugin'), {
     recursive: true,
@@ -215,7 +228,7 @@ try {
   const sections = releaseNotes.split(/^## /m).slice(1);
   const latestNotes = (sections[0] ?? '').trim();
   const verification = [
-    `# DeepSeekDesign ${version} — release verification`,
+    `# DeepSeek Design ${version} — release verification`,
     '',
     `Generated: ${new Date().toISOString()}`,
     `Node: ${process.version}`,
@@ -247,10 +260,11 @@ try {
     'The packaged `scripts/ui-smoke.mjs` boots an isolated real DeepSeek Harness Web instance in',
     'headless Chrome and drives the real workbench UI (open, modal semantics/inert app, import, timeline',
     'drop, maximized preview, workspace-only Projects menu + minute-backup toggle + clear-backups action,',
-    'marquee select/delete/undo, Escape handling, playback/WebAudio, export modal):',
+    'marquee select/delete/undo, Escape handling, playback/WebAudio, export modal, light/dark palette via',
+    'the real Harness appearance marker, and a conversation-timeline round trip):',
     '',
     '```',
-    'node scripts/ui-smoke.mjs             # expected: 24 PASS / 0 FAIL',
+    'node scripts/ui-smoke.mjs             # expected: 30 PASS / 0 FAIL',
     '```',
     '',
     `UI smoke result for this build: ${uiSmokeSummary}.`,

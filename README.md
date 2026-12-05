@@ -2,7 +2,7 @@
 
 # DeepSeekDesign
 
-[English](README.en.md) · [社区介绍与讨论](https://github.com/deepseek-ai/deepseek-harness/discussions/14093) · [下载 v1.0.0](https://github.com/utiwaaaaaien/DeepSeekDesign/releases/tag/v1.0.0)
+[English](README.en.md) · [社区介绍与讨论](https://github.com/deepseek-ai/deepseek-harness/discussions/14093) · [下载 v1.1.0](https://github.com/utiwaaaaaien/DeepSeekDesign/releases/tag/v1.1.0)
 
 DeepSeekDesign 是一个为 DeepSeek Harness 制作的代码动画工作台。你可以在原生会话中描述想要的动画，把生成的视频和自己的素材拖上时间线，剪辑后导出成片。
 
@@ -10,16 +10,22 @@ DeepSeekDesign 是一个为 DeepSeek Harness 制作的代码动画工作台。�
 
 ![DeepSeekDesign 工作台，展示粒子动画预览、视频轨、音频波形和当前会话](https://github.com/user-attachments/assets/71a9fe05-3e89-4803-b535-e94d335177bc)
 
+## v1.1.0 更新
+
+- **跟随 Harness 外观**。工作台支持浅色、深色和跟随系统，切换即时生效。
+- **从会话编辑时间线**。打开工作台后，可以请模型查看时间线，移动、修剪、拆分、复制、删除或选中片段。一次批量编辑可以一步撤销。
+- **修复素材和项目问题**。改善备份恢复、会话素材下载重试、长文件名处理和导出资源释放。
+
 ## 安装
 
-1. 从 GitHub Release 下载 `deepseek-design-1.0.0.tgz`。
+1. 从 GitHub Release 下载 `deepseek-design-1.1.0.tgz`。
 2. 在 Harness 的「插件 → 添加插件」中选择安装第三方插件，输入该文件的绝对路径并完成安装。
 3. 启用插件后，从侧栏或会话标题栏点击 **DeepSeekDesign** 打开工作台。
 
 CLI 用户也可以安装到 Web profile：
 
 ```sh
-dsh plugin --profile web add /绝对路径/deepseek-design-1.0.0.tgz
+dsh plugin --profile web add /绝对路径/deepseek-design-1.1.0.tgz
 dsh web
 ```
 
@@ -32,6 +38,8 @@ dsh web
 ## 试用示例
 
 > 做一段 5 秒、16:9 的代码动画。深蓝网格背景上，三个亮点沿不同的椭圆轨道移动。请用 JavaScript 绘制 Canvas 动画，再用 DeepSeekDesign 渲染成视频并放进素材库。
+
+打开包含片段的项目，也可以试试「查看当前时间线，把第一个视频片段在 2 秒处分割」。
 
 ## 兼容性
 

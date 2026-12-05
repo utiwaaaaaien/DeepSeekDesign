@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "DeepSeekDesign 1.0.0",
-    "description": "在 Harness 会话中生成 Canvas 动画，在时间线上编辑素材并导出视频。"
+    "title": "DeepSeek Design 1.1.0",
+    "description": "DeepSeek Design 1.1.0 — 代码动画工作台：在原生 Harness 会话里生成 Canvas 动画、导入素材、编辑时间线并导出成片；新增跟随 Harness 外观（浅色/深色/跟随系统）的日间与夜间主题，以及通过会话直接剪辑时间线（移动、裁剪、分割、删除、复制片段，一次工具调用为一步撤销）；项目按工作区管理，支持每分钟本地备份与安全恢复。"
   }
 }

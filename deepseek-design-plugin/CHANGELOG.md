@@ -1,5 +1,85 @@
 # Changelog
 
+## 1.1.0 — 2026-12-05
+
+新增跟随 Harness 的浅色和深色外观，可在原生会话中查看和编辑时间线。每次批量编辑可一步撤销。修复备份恢复、会话素材下载重试、长文件名和导出资源释放问题。
+
+Light/dark appearance that follows the Harness theme, timeline editing from the conversation, and the
+V1.1 review fixes. No data-format break: the project document stays `version: 1` and the project index
+stays `version: 2`. Plugin version is `1.1.0`.
+
+### Light and dark theme (follows the Harness appearance)
+
+- The workbench now supports the Harness **Appearance** preference end to end: `Light`, `Dark` and
+  `Follow system`. It is driven by the Host's live palette marker (`body[data-ds-dark-theme]`), so a
+  system appearance change (or a Harness setting change) switches the workbench without a reload.
+- Both palettes are complete: 115 semantic variables are declared for light and dark (the 27 original
+  tokens plus 88 new ones) and every chrome colour in the stylesheet and in inline tool rows now uses
+  them. The old fixed dark palette had 59 hex colours and 154 `rgba()` literals outside the token
+  block; that count is now **0** in both categories, and a regression test fails the build if a bare
+  chrome colour returns.
+- The dark palette is **byte-for-byte the V1.0.0 values**; only the light palette is new. Canvas
+  artwork, generated-scene rendering and the exported video are unchanged.
+- Accessibility: text and UI accents are asserted against WCAG AA for both palettes (40 direct text
+  pairs, 3 composited pairs, 5 UI accents and 10 graphic checks), including the timeline clips,
+  waveforms, trim handles, selection, playhead, progress bar and media overlays.
+
+### Timeline editing from the conversation (new)
+
+- New global tool `deepseek_design_edit_timeline` with `action: describe | edit | undo | redo`.
+  `describe` returns the project summary and clips (id, track, kind, name, start, end, duration,
+  source in/out, asset/generation ids). `edit` takes an atomic batch of operations:
+  `move` (optionally across tracks), `trim` (start/end edge to an absolute time), `split`,
+  `delete`, `duplicate` and `select`.
+- Every `edit` call is **one undo step** (Cmd/Ctrl+Z reverts the whole call) and reuses the same
+  timeline helpers as the UI, so the minimum clip length, source bounds, no-overlap rule, 7-day
+  timeline limit and per-track clip cap keep holding. A failed operation aborts the whole batch and
+  leaves the timeline untouched.
+- The project document stays in the browser. A bounded, in-memory bridge on the existing
+  `/deepseek-design/api` path publishes a timeline mirror and delivers commands; the tool waits for
+  the browser ack (about 2.5 s) and returns the applied receipt plus the fresh timeline, or a clear
+  failure (`workbench-unavailable`, `session-mismatch`, `user-editing`, `stale-revision`,
+  `invalid-operation`). Requests are JSON-only, same-origin, header-gated, size-capped and
+  Session-scoped; nothing is written to disk.
+- Safety guards: commands built on a stale timeline revision are rejected instead of overwriting newer
+  edits, a command is not applied while the user is dragging a clip, duplicate deliveries are
+  idempotent, and the retry path can reuse a `requestId`. The bridge is only live while the workbench
+  is open in the calling conversation; the tool explains what to ask the user for otherwise.
+- The conversation shows a compact **Timeline edit** receipt card for the tool call, and the timeline
+  updates live in the workbench.
+
+### Review fixes (independent V1.1 audit)
+
+- **Host:** a legal attachment/deliverable name that splits a non-BMP character at the 180-unit
+  display truncation no longer turns a valid file into a 404 (`Content-Disposition` encoding is now
+  code-point safe). Session attachment caches are LRU-ordered, bounded per Session, and reuse a
+  sorted listing between mutations.
+- **Client core:** a restored backup no longer re-imports the conversation media the restore removed;
+  a transient Session-media download failure no longer skips that export until the workbench is
+  reopened; a corrupt project document is backed up before being treated as a new project; deleting an
+  asset keeps media bytes that a retained backup still references; `trimClip` cannot persist a clip
+  past the 7-day timeline limit; the per-track clip cap is enforced on insert, not only on load;
+  `flushSave` no longer reports success while dropping the write for a not-ready scope.
+- **UI/UX and accessibility:** the workbench moves initial focus into the dialog; the split action
+  reports why nothing happened when the playhead is outside the selected clip; stale "project is too
+  large to back up" hints are cleared on project switch; nested interactive elements in clips and asset
+  cards were removed; timeline export stops its canvas capture track and the export job map is
+  bounded.
+- **Dead code:** the removed chat/model/skill bridge (`bridgeRequest`, model/skill loading, prompt
+  generation) is deleted; the `/deepseek-design/api` path now belongs to the timeline bridge. Legacy
+  project documents still read their historical chat field.
+
+### Verification and release
+
+- Node suite: **169 tests, 0 failures** (V1.0.0 baseline: 140), including theme palette
+  contrast/guard tests, Host bridge protocol tests and client batch-edit/bridge tests.
+- Real-Chrome export-worker smoke: **38 PASS / 0 FAIL**.
+- Real-GUI UI smoke: **30 PASS / 0 FAIL** — adds light/dark palette checks driven through the real Harness
+  appearance marker and a real conversation-timeline round trip in the running workbench.
+- Install note: the plugin is installed from a profile-local tarball built from this source; strip
+  macOS extended attributes before packing a local tarball (`xattr -cr`), otherwise AppleDouble `._*`
+  files can hide Plugin Manager display metadata.
+
 ## 1.0.0 — 2026-11-22
 
 First stable release: the V0.9.6 review's P1–P3 defects are fixed and covered by regression tests.

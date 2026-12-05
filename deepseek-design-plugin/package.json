@@ -1,9 +1,9 @@
 {
   "name": "@local/deepseek-design-workbench",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "A code animation workbench for DeepSeek Harness.",
+  "description": "DeepSeek Design — a light/dark code-animation workbench for the DSH Web GUI.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

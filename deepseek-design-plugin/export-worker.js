@@ -1,5 +1,5 @@
 /**
- * DeepSeekDesign — video export worker.
+ * DeepSeek Design — video export worker.
  *
  * Served by the plugin Host at GET /deepseek-design/export-worker.js and started
  * by the Client tool view as a classic same-origin Worker. This file is
@@ -83,7 +83,7 @@ function postError(error) {
 
 function blockGlobal(name) {
   const blocked = function blockedInExportWorker() {
-    throw new Error(name + ' is disabled in the DeepSeekDesign export worker.');
+    throw new Error(name + ' is disabled in the DeepSeek Design export worker.');
   };
   // Shadow the global scope binding and also replace any prototype that owns
   // the member: `Object.getPrototypeOf(self).fetch` must not reach the real

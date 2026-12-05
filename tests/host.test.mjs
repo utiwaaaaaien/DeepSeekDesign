@@ -18,6 +18,9 @@ const SESSION_ATTACHMENT_PATH = '/deepseek-design/session-attachment';
 const SESSION_OBJECT_PATH = '/deepseek-design/session-object';
 const SESSION_DELIVERABLE_PATH = '/deepseek-design/session-deliverable';
 const TOOL_NAME = 'deepseek_design_export_video';
+const TIMELINE_TOOL_NAME = 'deepseek_design_edit_timeline';
+const BRIDGE_PATH = '/deepseek-design/api';
+const BRIDGE_HEADER = 'x-dsh-design-bridge';
 const MAX_CODE_CHARS = 2_000_000;
 const WORKER_CSP = "default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'; img-src data: blob:";
 const VALID_CODE = 'function draw(ctx, t, width, height) {\n  ctx.fillRect(0, 0, width, height);\n}\n';
@@ -64,8 +67,8 @@ function createFakeHarness(services = {}) {
     ctx,
     definitions,
     routes,
-    getTool() {
-      return definitions.get(TOOL_NAME);
+    getTool(name = TOOL_NAME) {
+      return definitions.get(name);
     },
     getRoute(path = WORKER_PATH) {
       return routes.get(path);
@@ -133,9 +136,9 @@ test('Host registers one global tool, the worker route, and the session media ro
 
   const harness = createFakeHarness();
   try {
-    assert.equal(harness.definitions.size, 1, 'exactly one tool is registered');
-    assert.equal(harness.routes.size, 5, 'the worker, three session media routes, and the object/deliverable routes are registered');
-    assert.equal(harness.routes.has('/deepseek-design/api'), false, 'the old chat API route must be gone');
+    assert.equal(harness.definitions.size, 2, 'the export tool and the timeline tool are registered');
+    assert.equal(harness.routes.size, 6, 'the worker, the timeline bridge, three session media routes, and the object/deliverable routes are registered');
+    assert.equal(harness.routes.has(BRIDGE_PATH), true, 'the timeline bridge route is registered');
     assert.equal(harness.routes.has(WORKER_PATH), true);
     assert.equal(harness.routes.has(SESSION_MEDIA_PATH), true);
     assert.equal(harness.routes.has(SESSION_ATTACHMENT_PATH), true);
@@ -150,6 +153,13 @@ test('Host registers one global tool, the worker route, and the session media ro
     assert.equal(typeof tool.output, 'object');
     assert.equal(typeof tool.output.render, 'function');
 
+    const timelineTool = harness.getTool(TIMELINE_TOOL_NAME);
+    assert.equal(timelineTool.name, TIMELINE_TOOL_NAME);
+    assert.equal(typeof timelineTool.execute, 'function');
+    assert.ok(timelineTool.description.length > 120, 'timeline tool description must explain the workbench requirement and undo step');
+    assert.deepEqual(timelineTool.parameters.required, ['action']);
+    assert.deepEqual(timelineTool.parameters.properties.action.enum, ['describe', 'edit', 'undo', 'redo']);
+
     const route = harness.getRoute();
     assert.equal(route.kind, 'exact');
     assert.equal(typeof route.handler, 'function');
@@ -157,7 +167,7 @@ test('Host registers one global tool, the worker route, and the session media ro
     harness.dispose();
   }
 
-  assert.equal(harness.definitions.size, 0, 'dispose unregisters the tool');
+  assert.equal(harness.definitions.size, 0, 'dispose unregisters both tools');
   assert.equal(harness.routes.size, 0, 'dispose unregisters every route');
 });
 
@@ -172,6 +182,7 @@ test('Export tool schema advertises the documented parameters, enums, and hard l
     assert.deepEqual(Object.keys(parameters.properties), ['title', 'duration', 'code', 'aspect', 'resolution', 'fps']);
 
     assert.equal(parameters.properties.title.type, 'string');
+    assert.equal(parameters.properties.title.maxLength, 120);
     assert.equal(parameters.properties.code.type, 'string');
     assert.equal(parameters.properties.code.maxLength, MAX_CODE_CHARS);
     assert.equal(parameters.properties.duration.type, 'number');
@@ -187,6 +198,19 @@ test('Export tool schema advertises the documented parameters, enums, and hard l
     assert.deepEqual(schema.required, ['status', 'message']);
     assert.deepEqual(schema.properties.status.enum, ['queued']);
     assert.equal(schema.properties.message.type, 'string');
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('Export tool truncates the title to the advertised 120-character limit', async () => {
+  const harness = createFakeHarness();
+  try {
+    const queued = await harness.getTool().execute({ ...VALID_ARGUMENTS, title: 'x'.repeat(200) }, {});
+    assert.equal(queued.status, 'queued');
+    const quoted = queued.message.match(/"([^"]+)"/);
+    assert.ok(quoted, 'the receipt quotes the normalized title');
+    assert.equal(quoted[1].length, 120, 'the Host must normalize to the same 120-character limit the model is given');
   } finally {
     harness.dispose();
   }
@@ -411,11 +435,387 @@ test('Session media routes import only explicitly exported video/audio files', a
 
 test('Host source no longer contains the old chat, model, scene, or skill bridge', () => {
   const source = readFileSync(join(PLUGIN, 'index.js'), 'utf8');
-  assert.doesNotMatch(source, /deepseek-design\/api/, 'the old HTTP API path must be gone');
   assert.doesNotMatch(source, /MOTION_SKILL|createHostBridge|systemPrompt/);
   assert.doesNotMatch(source, /llm\.listProviders|resolveModelInfo|model-directory/);
   assert.doesNotMatch(source, /skills\.register|skills\.list|skill-directory/);
   assert.doesNotMatch(source, /SCENE_TYPES|sanitizeSpec|generation-timeout/);
+  // The old API path is now the timeline bridge, and it must stay timeline-only:
+  // no chat, model, skill or scene action may return through it.
+  assert.doesNotMatch(source, /action: 'models'|action: 'skills'|action: 'generate'|action: 'chat'/);
+  assert.match(source, /const BRIDGE_PATH = '\/deepseek-design\/api'/);
+  assert.match(source, /timeline\/sync/);
+  assert.match(source, /timeline\/ack/);
+});
+
+/* ------------------------------------------------------------------------- *
+ * Conversation timeline bridge: the global tool + /deepseek-design/api
+ * ------------------------------------------------------------------------- */
+
+function bridgeSnapshot(overrides = {}) {
+  return {
+    v: 1,
+    kind: 'timeline/sync',
+    sessionId: 'session-1',
+    projectId: 'prj_1',
+    projectName: 'Launch',
+    aspect: '16:9',
+    revision: 4,
+    selectedClipIds: [],
+    editing: false,
+    timeline: {
+      video: [
+        { id: 'clip-a', kind: 'asset', name: 'intro.mp4', start: 0, duration: 4, sourceIn: 0, sourceDuration: 4, assetId: 'asset-1' },
+      ],
+      audio: [],
+      music: [],
+    },
+    ...overrides,
+  };
+}
+
+function editedSnapshot(overrides = {}) {
+  return bridgeSnapshot({
+    revision: 5,
+    selectedClipIds: ['clip-a'],
+    timeline: {
+      video: [{ id: 'clip-a', kind: 'asset', name: 'intro.mp4', start: 6, duration: 4, sourceIn: 0, sourceDuration: 4, assetId: 'asset-1' }],
+      audio: [],
+      music: [],
+    },
+    ...overrides,
+  });
+}
+
+function execFor(sessionId) {
+  return { agent: { id: sessionId } };
+}
+
+function jsonRequest(port, body, options = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = typeof body === 'string' ? body : JSON.stringify(body);
+    const headers = { 'content-type': 'application/json', [BRIDGE_HEADER]: '1' };
+    for (const [name, value] of Object.entries(options.headers ?? {})) headers[name] = value;
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: options.path ?? BRIDGE_PATH,
+      method: options.method ?? 'POST',
+      headers,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    req.setTimeout(5000, () => req.destroy(new Error('bridge request timeout')));
+    req.end(payload);
+  });
+}
+
+function parseBridgeBody(response) {
+  return JSON.parse(response.body.toString('utf8'));
+}
+
+async function startBridgeServer(harness) {
+  return startServer(harness.getRoute(BRIDGE_PATH).handler);
+}
+
+async function syncBridge(port, overrides = {}) {
+  const response = await jsonRequest(port, bridgeSnapshot(overrides));
+  assert.equal(response.status, 200);
+  const payload = parseBridgeBody(response);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.v, 1);
+  assert.ok(Array.isArray(payload.commands));
+  return payload;
+}
+
+async function ackBridge(port, body) {
+  const response = await jsonRequest(port, { ...body, kind: 'timeline/ack', v: 1 });
+  assert.equal(response.status, 200);
+  assert.equal(parseBridgeBody(response).ok, true);
+}
+
+async function waitForBridgeCommand(port, overrides = {}) {
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    const payload = await syncBridge(port, overrides);
+    if (payload.commands.length > 0) return payload.commands[0];
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error('bridge command did not arrive');
+}
+
+test('Timeline tool requires a Session conversation and an open workbench', async () => {
+  const harness = createFakeHarness();
+  try {
+    const tool = harness.getTool(TIMELINE_TOOL_NAME);
+    await assert.rejects(() => tool.execute({ action: 'describe' }, {}), /Session conversation/);
+    const exec = execFor('session-requires');
+    await assert.rejects(() => tool.execute({ action: 'describe' }, exec), /workbench is not open/);
+    await assert.rejects(() => tool.execute({ action: 'edit', operations: [] }, exec), /non-empty operations/);
+    await assert.rejects(() => tool.execute({ action: 'edit' }, exec), /non-empty operations/);
+    await assert.rejects(() => tool.execute({ action: 'nope' }, exec), /action must be one of/);
+    await assert.rejects(() => tool.execute({ action: 'describe', operations: [] }, exec), /only accepted with action "edit"/);
+    await assert.rejects(
+      () => tool.execute({ action: 'edit', operations: [{ kind: 'move', clipId: 'clip-a', start: 1 }] }, exec),
+      /workbench is not open/,
+    );
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('Timeline tool describes the published timeline and truncates oversized listings', async () => {
+  const harness = createFakeHarness();
+  const server = await startBridgeServer(harness);
+  const sessionId = 'session-describe';
+  try {
+    await syncBridge(server.port, { sessionId });
+    const tool = harness.getTool(TIMELINE_TOOL_NAME);
+    const exec = execFor(sessionId);
+    const described = await tool.execute({ action: 'describe' }, exec);
+    assert.equal(described.status, 'described');
+    assert.equal(described.project.projectId, 'prj_1');
+    assert.equal(described.project.totalClips, 1);
+    assert.equal(described.project.revision, 4);
+    assert.equal(described.truncated, false);
+    const video = described.tracks.find((track) => track.track === 'video');
+    assert.equal(video.clips.length, 1);
+    assert.equal(video.clips[0].id, 'clip-a');
+    assert.equal(video.clips[0].end, 4);
+    const audio = await tool.execute({ action: 'describe', track: 'audio' }, exec);
+    assert.equal(audio.tracks.length, 1);
+    assert.equal(audio.tracks[0].clips.length, 0);
+    const missing = await tool.execute({ action: 'describe', clipIds: ['nope'] }, exec);
+    assert.equal(missing.tracks.every((track) => track.clips.length === 0), true);
+    assert.equal(missing.truncated, false);
+
+    const many = Array.from({ length: 120 }, (_, index) => ({
+      id: 'bulk-' + index,
+      kind: 'asset',
+      name: 'clip-' + index,
+      start: index,
+      duration: 1,
+      sourceIn: 0,
+      sourceDuration: 1,
+    }));
+    await syncBridge(server.port, { sessionId, timeline: { video: many, audio: [], music: [] } });
+    const bulk = await tool.execute({ action: 'describe' }, exec);
+    assert.equal(bulk.truncated, true);
+    assert.equal(bulk.tracks[0].clips.length, 100);
+    assert.equal(bulk.tracks[0].totalClips, 120);
+  } finally {
+    await server.close();
+    harness.dispose();
+  }
+});
+
+test('Timeline edit round trip: tool queues a command, the browser acks, and the new timeline returns', async () => {
+  const harness = createFakeHarness();
+  const server = await startBridgeServer(harness);
+  const sessionId = 'session-edit';
+  try {
+    await syncBridge(server.port, { sessionId });
+    const tool = harness.getTool(TIMELINE_TOOL_NAME);
+    const exec = execFor(sessionId);
+
+    const edit = tool.execute({
+      action: 'edit',
+      requestId: 'req-move-1',
+      operations: [{ kind: 'move', clipId: 'clip-a', start: 6 }],
+    }, exec);
+    const command = await waitForBridgeCommand(server.port, { sessionId });
+    assert.equal(command.action, 'edit');
+    assert.deepEqual(command.operations, [{ kind: 'move', clipId: 'clip-a', start: 6 }]);
+    await ackBridge(server.port, {
+      ...editedSnapshot({ sessionId }),
+      commandId: command.id,
+      ok: true,
+      message: 'Moved intro.mp4 to 6s.',
+      result: { operations: [{ kind: 'move', clipId: 'clip-a' }] },
+    });
+    const applied = await edit;
+    assert.equal(applied.status, 'applied');
+    assert.equal(applied.project.revision, 5);
+    assert.equal(applied.message, 'Moved intro.mp4 to 6s.');
+    assert.deepEqual(applied.project.selectedClipIds, ['clip-a']);
+    assert.equal(applied.tracks[0].clips[0].start, 6);
+    assert.deepEqual(applied.applied, { operations: [{ kind: 'move', clipId: 'clip-a' }] });
+
+    // The same requestId must not queue a second command; it replays the result.
+    const replayed = await tool.execute({
+      action: 'edit',
+      requestId: 'req-move-1',
+      operations: [{ kind: 'move', clipId: 'clip-a', start: 6 }],
+    }, exec);
+    assert.equal(replayed.status, 'applied');
+    assert.equal(replayed.project.revision, 5);
+    const quiet = await syncBridge(server.port, { ...editedSnapshot(), sessionId });
+    assert.equal(quiet.commands.length, 0);
+
+    // A rejected ack surfaces the browser reason as the tool failure. Attach the
+    // rejection handler immediately so the HTTP round trip cannot leave an
+    // unhandled-rejection window.
+    const failing = tool.execute({
+      action: 'edit',
+      operations: [{ kind: 'trim', clipId: 'clip-a', edge: 'end', time: 9 }],
+    }, exec).catch((error) => error);
+    const failingCommand = await waitForBridgeCommand(server.port, { ...editedSnapshot(), sessionId });
+    await ackBridge(server.port, {
+      sessionId,
+      commandId: failingCommand.id,
+      ok: false,
+      error: 'Clip "clip-a" would overlap the next clip.',
+    });
+    const failure = await failing;
+    assert.ok(failure instanceof Error);
+    assert.match(failure.message, /overlap/);
+
+    const undoPromise = tool.execute({ action: 'undo' }, exec);
+    const undoCommand = await waitForBridgeCommand(server.port, { ...editedSnapshot(), sessionId });
+    assert.equal(undoCommand.action, 'undo');
+    assert.deepEqual(undoCommand.operations, []);
+    await ackBridge(server.port, { sessionId, commandId: undoCommand.id, ok: true, message: 'Undid the move.' });
+    const undone = await undoPromise;
+    assert.equal(undone.status, 'applied');
+    assert.equal(undone.message, 'Undid the move.');
+  } finally {
+    await server.close();
+    harness.dispose();
+  }
+});
+
+test('Timeline tool validates operations against the live snapshot before queueing', async () => {
+  const harness = createFakeHarness();
+  const server = await startBridgeServer(harness);
+  const sessionId = 'session-validate';
+  try {
+    await syncBridge(server.port, { sessionId });
+    const tool = harness.getTool(TIMELINE_TOOL_NAME);
+    const exec = execFor(sessionId);
+    await assert.rejects(
+      () => tool.execute({ action: 'edit', operations: [{ kind: 'move', clipId: 'ghost', start: 1 }] }, exec),
+      /not on the timeline/,
+    );
+    await assert.rejects(
+      () => tool.execute({ action: 'edit', operations: [{ kind: 'trim', clipId: 'clip-a', edge: 'end', time: 0 }] }, exec),
+      /remove the whole clip/,
+    );
+    await assert.rejects(
+      () => tool.execute({ action: 'edit', operations: [{ kind: 'split', clipId: 'clip-a', at: 9 }] }, exec),
+      /outside that range/,
+    );
+    await assert.rejects(
+      () => tool.execute({ action: 'edit', operations: [{ kind: 'delete', clipIds: ['clip-a', 'ghost'] }] }, exec),
+      /not on the timeline/,
+    );
+    const quiet = await syncBridge(server.port, { sessionId });
+    assert.equal(quiet.commands.length, 0, 'invalid operations must never reach the browser');
+
+    await syncBridge(server.port, { sessionId, editing: true });
+    await assert.rejects(
+      () => tool.execute({ action: 'edit', operations: [{ kind: 'move', clipId: 'clip-a', start: 1 }] }, exec),
+      /dragging clips/,
+    );
+    await assert.rejects(() => tool.execute({ action: 'undo' }, exec), /dragging clips/);
+  } finally {
+    await server.close();
+    harness.dispose();
+  }
+});
+
+test('Timeline tool reports a pending edit when the workbench does not acknowledge in time', async () => {
+  const harness = createFakeHarness();
+  const server = await startBridgeServer(harness);
+  const sessionId = 'session-pending';
+  try {
+    await syncBridge(server.port, { sessionId });
+    const tool = harness.getTool(TIMELINE_TOOL_NAME);
+    const exec = execFor(sessionId);
+    const outcome = await tool.execute({
+      action: 'edit',
+      operations: [{ kind: 'move', clipId: 'clip-a', start: 2 }],
+    }, exec);
+    assert.equal(outcome.status, 'pending');
+    assert.match(outcome.message, /describe/);
+    assert.equal(outcome.project.projectId, 'prj_1');
+    const quiet = await syncBridge(server.port, { sessionId });
+    assert.equal(quiet.commands.length, 0, 'an unacknowledged command is withdrawn, not redelivered');
+  } finally {
+    await server.close();
+    harness.dispose();
+  }
+});
+
+test('Timeline bridge refuses malformed, cross-origin, and oversized requests', async () => {
+  const harness = createFakeHarness();
+  const server = await startBridgeServer(harness);
+  try {
+    const getResponse = await jsonRequest(server.port, '', { method: 'GET' });
+    assert.equal(getResponse.status, 405);
+    assert.equal(getResponse.headers.allow, 'POST');
+
+    const missingHeader = await jsonRequest(server.port, bridgeSnapshot(), { headers: { [BRIDGE_HEADER]: '' } });
+    assert.equal(missingHeader.status, 403);
+    assert.equal(parseBridgeBody(missingHeader).error.code, 'invalid-bridge-header');
+
+    const wrongType = await jsonRequest(server.port, bridgeSnapshot(), { headers: { 'content-type': 'text/plain' } });
+    assert.equal(wrongType.status, 415);
+
+    const badOrigin = await jsonRequest(server.port, bridgeSnapshot(), { headers: { origin: 'http://evil.example' } });
+    assert.equal(badOrigin.status, 403);
+    assert.equal(parseBridgeBody(badOrigin).error.code, 'invalid-origin');
+
+    const badJson = await jsonRequest(server.port, '{"kind":');
+    assert.equal(badJson.status, 400);
+    assert.equal(parseBridgeBody(badJson).error.code, 'invalid-json');
+
+    const unknownKind = await jsonRequest(server.port, { kind: 'timeline/nope', sessionId: 'session-http' });
+    assert.equal(unknownKind.status, 400);
+
+    const badSnapshot = await jsonRequest(server.port, bridgeSnapshot({ sessionId: 'session-http', revision: -1 }));
+    assert.equal(badSnapshot.status, 400);
+    const zeroClip = await jsonRequest(server.port, bridgeSnapshot({
+      sessionId: 'session-http',
+      timeline: { video: [{ id: 'clip-a', start: 0, duration: 0 }], audio: [], music: [] },
+    }));
+    assert.equal(zeroClip.status, 400);
+
+    const ackUnknownSession = await jsonRequest(server.port, {
+      kind: 'timeline/ack',
+      v: 1,
+      sessionId: 'session-never-seen',
+      commandId: 'cmd_1',
+      ok: true,
+    });
+    assert.equal(ackUnknownSession.status, 409);
+
+    const huge = 'x'.repeat(512 * 1024 + 32);
+    const oversized = await jsonRequest(server.port, huge);
+    assert.equal(oversized.status, 413);
+  } finally {
+    await server.close();
+    harness.dispose();
+  }
+});
+
+test('Timeline bridge is scoped to the calling conversation', async () => {
+  const harness = createFakeHarness();
+  const server = await startBridgeServer(harness);
+  try {
+    await syncBridge(server.port, { sessionId: 'session-other' });
+    const tool = harness.getTool(TIMELINE_TOOL_NAME);
+    await assert.rejects(
+      () => tool.execute({ action: 'describe' }, execFor('session-scoped-caller')),
+      /open in a different conversation/,
+    );
+    const described = await tool.execute({ action: 'describe' }, execFor('session-other'));
+    assert.equal(described.status, 'described');
+  } finally {
+    await server.close();
+    harness.dispose();
+  }
 });
 
 /*
@@ -725,8 +1125,8 @@ test('Export tool execute accepts schema boundaries and formats the receipt', as
     assert.match(fractional.message, /1080p, 16:9, 30 fps/);
 
     const longTitle = await tool.execute({ title: 'x'.repeat(250), duration: 1, code: VALID_CODE }, {});
-    assert.equal(longTitle.message.includes('x'.repeat(200)), true, 'titles are capped at 200 characters');
-    assert.equal(longTitle.message.includes('x'.repeat(201)), false);
+    assert.equal(longTitle.message.includes('x'.repeat(120)), true, 'titles are capped at the advertised 120 characters');
+    assert.equal(longTitle.message.includes('x'.repeat(121)), false);
 
     const wide4k = await tool.execute({ ...VALID_ARGUMENTS, aspect: '21:9', resolution: '4k', fps: 24 }, {});
     assert.match(wide4k.message, /4k, 21:9, 24 fps/);
@@ -1422,6 +1822,45 @@ test('Session media lists and serves long stored names with the full provider re
     await mediaServer.close();
     await attachmentServer.close();
     harness.dispose();
+  }
+});
+
+test('Session routes serve a legal name that splits a non-BMP character at the display truncation (V1.1 regression)', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'dsd-host-emoji-'));
+  const longName = 'a'.repeat(179) + '😀' + '.mp4';
+  assert.equal(longName.slice(0, 180).length, 180);
+  assert.match(longName.slice(0, 180), /[\uD800-\uDBFF]$/, 'the naive 180-unit cut ends on a lone high surrogate');
+  const delivered = join(tempDir, longName);
+  writeFileSync(delivered, Buffer.from([7, 8, 9]));
+  const sessionQuery = {
+    async readSession() {
+      return { events: [{ seq: 1, type: 'deliverables/presented', time: 10, data: { files: [{ path: delivered }] } }] };
+    },
+  };
+  const harness = createFakeHarness({ sessionQuery, attachments: {} });
+  const sessionId = 'emoji-deliverable-1';
+  const server = await startServer(harness.getRoute(SESSION_DELIVERABLE_PATH).handler);
+  const url = SESSION_DELIVERABLE_PATH + '?sessionId=' + sessionId + '&path=' + encodeURIComponent(delivered);
+  try {
+    for (const method of ['GET', 'HEAD']) {
+      const served = await request(server.port, url, method);
+      assert.equal(served.status, 200, method + ' must serve the file instead of answering 404');
+      const disposition = served.headers['content-disposition'];
+      assert.equal(typeof disposition, 'string');
+      assert.match(disposition, /^inline; filename="/);
+      const encoded = disposition.split("filename*=UTF-8''")[1];
+      assert.ok(typeof encoded === 'string' && encoded.length > 0);
+      assert.doesNotThrow(() => decodeURIComponent(encoded), 'the header must not contain a lone surrogate');
+      if (method === 'GET') {
+        assert.deepEqual([...served.body], [7, 8, 9]);
+        assert.equal(served.headers['content-type'], 'video/mp4');
+        assert.equal(served.headers['content-length'], '3');
+      }
+    }
+  } finally {
+    await server.close();
+    harness.dispose();
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });
 

@@ -55,6 +55,21 @@ window.__ModuleLoader__.load({
     const CONVERSATION_FILE_MIME = 'application/x-deepseek-design-conversation-file';
     const SESSION_MEDIA_POLL_MS = 4000;
     const MAX_SESSION_MEDIA_PER_SYNC = 12;
+    // A transient download/decode failure must not skip a conversation export
+    // for the whole session: retry it on the next polls, then give up (BUG-03).
+    const SESSION_MEDIA_MAX_ATTEMPTS = 3;
+    // Conversation timeline bridge (Host tool deepseek_design_edit_timeline).
+    // The browser publishes a bounded project/timeline mirror to the Host and
+    // applies the commands the Host tool queues, then acknowledges each one.
+    const TIMELINE_TOOL_NAME = 'deepseek_design_edit_timeline';
+    const TIMELINE_BRIDGE_VERSION = 1;
+    const TIMELINE_BRIDGE_POLL_MS = 700;
+    const TIMELINE_BRIDGE_HEARTBEAT_MS = 8000;
+    const TIMELINE_BRIDGE_TIMEOUT_MS = 5000;
+    const TIMELINE_BRIDGE_MAX_CLIPS = 2000;
+    const TIMELINE_BRIDGE_MAX_OPERATIONS = 100;
+    const TIMELINE_BRIDGE_ACK_LIMIT = 200;
+    const TIMELINE_BRIDGE_TRACK_IDS = ['video', 'audio', 'music'];
     const MAX_ASSETS = 10_000;
     const MAX_GENERATIONS = 2_000;
     const MAX_CLIPS_PER_TRACK = 20_000;
@@ -245,6 +260,9 @@ window.__ModuleLoader__.load({
     }
 
     const exportJobs = new Map();
+    // Finished per-tool-call job records are only a render hint; bound the map so
+    // repeated exports cannot grow it for the lifetime of the page (BUG-16).
+    const EXPORT_JOB_LIMIT = 20;
     const exportJobListeners = new Set();
     function subscribeExportJobs(listener) {
       exportJobListeners.add(listener);
@@ -258,6 +276,15 @@ window.__ModuleLoader__.load({
       const previous = exportJobs.get(key);
       const next = { ...(previous ?? {}), ...patch };
       exportJobs.set(key, next);
+      if (exportJobs.size > EXPORT_JOB_LIMIT) {
+        for (const [candidateKey, candidate] of exportJobs) {
+          if (exportJobs.size <= EXPORT_JOB_LIMIT) break;
+          if (candidateKey === key) continue;
+          if (candidate !== null && candidate !== undefined
+            && (candidate.status === 'rendering' || candidate.status === 'pending' || candidate.status === 'queued')) continue;
+          exportJobs.delete(candidateKey);
+        }
+      }
       for (const listener of [...exportJobListeners]) {
         try { listener(); } catch { /* A subscriber may already be gone. */ }
       }
@@ -297,14 +324,14 @@ window.__ModuleLoader__.load({
     const AUDIO_KINDS = new Set(['audio']);
 
     const zh = {
-      'panel.label': 'DeepSeekDesign',
+      'panel.label': 'DeepSeek Design',
       'project.untitled': '未命名项目',
       'project.namePlaceholder': '项目名称',
       'project.manage': '项目管理',
       'project.menu': '项目菜单',
       'project.load': '导入为新项目…',
       'project.export': '导出项目文件',
-      'project.invalid': '不是有效的 DeepSeekDesign 项目文件',
+      'project.invalid': '不是有效的 DeepSeek Design 项目文件',
       'project.tooLarge': '项目文件过大，无法加载',
       'project.busy': '正在导入素材，请稍候',
       'project.operationBusy': '正在处理项目文件，请稍候',
@@ -318,6 +345,8 @@ window.__ModuleLoader__.load({
       'project.backupLast': '上次备份：{time}',
       'project.backupNone': '尚未生成备份',
       'project.backupTooLarge': '工程较大，备份已跳过',
+      'toast.projectCorrupt': '项目文件已损坏，无法读取；原始内容已另存为备份。',
+      'export.missingMedia': '所选片段缺少媒体文件，无法导出。请重新导入缺失的素材。',
       'project.backupClear': '清除所有备份',
       'project.backupClearConfirm': '清除本机保存的所有项目备份？该操作不可撤销。',
       'project.backupRestore': '恢复最近备份',
@@ -342,7 +371,6 @@ window.__ModuleLoader__.load({
       'save.error': '未保存',
       'actions.export': '导出',
       'actions.import': '导入素材',
-      'actions.retry': '重试',
       'actions.close': '关闭',
       'assets.title': '素材库',
       'assets.contextMenu': '素材操作',
@@ -364,7 +392,7 @@ window.__ModuleLoader__.load({
       'assets.sourceExport': '项目成片',
       'session.open': '会话',
       'session.chatTitle': '当前会话',
-      'session.openWorkbench': 'DeepSeekDesign',
+      'session.openWorkbench': 'DeepSeek Design',
       'assets.filterLabel': '文件类型',
       'assets.searchPlaceholder': '搜索素材',
       'assets.filter.all': '全部文件',
@@ -397,29 +425,6 @@ window.__ModuleLoader__.load({
       'transport.volume': '音量',
       'transport.mute': '静音',
       'transport.unmute': '取消静音',
-      'chat.modelTitle': '模型选择',
-      'chat.connected': 'DeepSeek Harness 已连接',
-      'chat.connecting': '正在连接模型…',
-      'chat.unavailable': '模型不可用',
-      'chat.selectModel': '选择模型',
-      'chat.modelsEmpty': '没有可用模型',
-      'chat.noModel': '暂无可用的 Harness 模型。连接模型后重试，或使用本地草图。',
-      'chat.placeholder': '描述你想怎么剪…',
-      'chat.send': '发送',
-      'chat.stop': '停止生成',
-      'chat.localSketch': '使用本地草图',
-      'chat.apply': '应用到时间线',
-      'chat.discard': '放弃草稿',
-      'chat.applied': '已应用',
-      'chat.discarded': '已放弃',
-      'chat.draftCard': '动画草稿',
-      'chat.generationError': '生成失败',
-      'chat.stopped': '生成已停止',
-      'chat.draftReady': '动画已生成。',
-      'chat.localReply': '已用本地草图生成预览。连接模型后可继续细化。',
-      'chat.localNote1': '本地构图与配色',
-      'chat.localNote2': '可直接编辑',
-      'chat.localNote3': '可继续用对话修改',
       'tool.exporting': '正在准备导出视频…',
       'tool.rendering': '正在渲染视频',
       'tool.ready': '已导出到素材库',
@@ -429,30 +434,16 @@ window.__ModuleLoader__.load({
       'tool.duration': '时长',
       'tool.cancelled': '已取消',
       'tool.pending': '等待导出',
-      'chat.refresh': '刷新模型连接',
-      'chat.upload': '上传',
-      'chat.resizeComposer': '拖动调整输入框高度',
-      'chat.skill': 'Skill',
-      'chat.skillTitle': '使用 Skill',
-      'chat.skillSearch': '搜索 Skill',
-      'chat.skillEmpty': '没有可用的 Skill',
-      'chat.skillNoMatch': '没有匹配的 Skill',
-      'chat.skillLimit': '最多选择 2 个 Skill',
-      'chat.reference': '参考',
-      'chat.contextTimeline': '当前时间线',
+      'tool.timelineTitle': '时间线编辑',
+      'tool.timelineEditing': '正在编辑时间线…',
+      'tool.timelineReady': '时间线已更新',
+      'tool.timelineFailed': '时间线编辑失败',
       'chat.dropAsset': '松开以添加到会话',
       'chat.assetAttached': '已添加到会话附件',
       'chat.assetAttachFailed': '无法读取素材文件',
       'chat.conversationFileImported': '会话文件已导入素材库',
       'chat.conversationFileFailed': '无法导入会话文件',
-      'chat.remove': '移除',
-      'chat.assistant': 'DeepSeekDesign',
       'chat.localSource': '本地草图',
-      'model.default': '默认',
-      'model.loading': '正在读取模型…',
-      'model.reasoning': '推理等级',
-      'model.back': '返回',
-      'activity.composing': '正在生成动画…',
       'timeline.title': '时间线',
       'timeline.trackVideo': '视频',
       'timeline.trackAudio': '音频',
@@ -462,6 +453,7 @@ window.__ModuleLoader__.load({
       'timeline.emptyMusic': '拖入音频或添加配乐',
       'timeline.addMusic': '添加配乐',
       'timeline.split': '在播放头分割',
+      'timeline.splitOutside': '请把播放头移到所选片段内部（距两端至少 0.5 秒）再分割。',
       'timeline.undo': '撤销',
       'timeline.redo': '重做',
       'timeline.zoom': '时间线缩放',
@@ -518,7 +510,6 @@ window.__ModuleLoader__.load({
       'toast.conversationAdded': '会话文件已加入时间线',
       'toast.importPartial': '部分素材未能导入',
       'toast.applied': '草稿已应用到时间线',
-      'toast.discarded': '草稿已放弃',
       'toast.audioAdded': '音频已加入轨道',
       'toast.musicAdded': '配乐已添加',
       'toast.saveFailed': '无法保存到本机，本次会话仍可用。',
@@ -533,28 +524,25 @@ window.__ModuleLoader__.load({
       'toast.mediaSessionOnly': '本机素材存储不可用，导入的素材仅在本次会话可用。',
       'toast.exported': '视频已导出',
       'toast.exportedLibrary': '视频已导出并加入素材库',
-      'toast.referenceLimit': '最多同时使用 2 个 Skill',
       'toast.fileUnsupported': '不支持的文件类型',
       'toast.fileTooLarge': '文件太大',
       'toast.audioDecode': '音频无法解码',
       'toast.videoDecode': '视频无法读取',
       'toast.imageDecode': '图片无法读取',
       'error.generic': '发生未知错误。',
-      'error.request': '请求模型失败。',
-      'error.parse': '模型返回的内容无法解析为动画。',
       'media.videoRef': '视频参考',
       'media.imageRef': '图片参考',
       'media.audioRef': '音频',
     };
     const en = {
-      'panel.label': 'DeepSeekDesign',
+      'panel.label': 'DeepSeek Design',
       'project.untitled': 'Untitled project',
       'project.namePlaceholder': 'Project name',
       'project.manage': 'Projects',
       'project.menu': 'Project menu',
       'project.load': 'Import as new project…',
       'project.export': 'Export project file',
-      'project.invalid': 'This is not a valid DeepSeekDesign project file',
+      'project.invalid': 'This is not a valid DeepSeek Design project file',
       'project.tooLarge': 'This project file is too large to load',
       'project.busy': 'Media import is in progress. Try again in a moment.',
       'project.operationBusy': 'A project file operation is already in progress.',
@@ -568,6 +556,8 @@ window.__ModuleLoader__.load({
       'project.backupLast': 'Last backup: {time}',
       'project.backupNone': 'No backup yet',
       'project.backupTooLarge': 'Project is large; backups are skipped',
+      'toast.projectCorrupt': 'The saved project file is corrupt and could not be read; its original content was kept as a backup.',
+      'export.missingMedia': 'Some clips are missing their media files, so the video cannot be exported. Re-import the missing media.',
       'project.backupClear': 'Clear all backups',
       'project.backupClearConfirm': 'Clear every locally stored project backup? This cannot be undone.',
       'project.backupRestore': 'Restore latest backup',
@@ -592,7 +582,6 @@ window.__ModuleLoader__.load({
       'save.error': 'Not saved',
       'actions.export': 'Export',
       'actions.import': 'Import',
-      'actions.retry': 'Retry',
       'actions.close': 'Close',
       'assets.title': 'Asset library',
       'assets.contextMenu': 'Asset actions',
@@ -614,7 +603,7 @@ window.__ModuleLoader__.load({
       'assets.sourceExport': 'Project export',
       'session.open': 'Conversation',
       'session.chatTitle': 'Current conversation',
-      'session.openWorkbench': 'DeepSeekDesign',
+      'session.openWorkbench': 'DeepSeek Design',
       'assets.filterLabel': 'File type',
       'assets.searchPlaceholder': 'Search assets',
       'assets.filter.all': 'All files',
@@ -647,29 +636,6 @@ window.__ModuleLoader__.load({
       'transport.volume': 'Volume',
       'transport.mute': 'Mute',
       'transport.unmute': 'Unmute',
-      'chat.modelTitle': 'Model',
-      'chat.connected': 'DeepSeek Harness connected',
-      'chat.connecting': 'Connecting to models…',
-      'chat.unavailable': 'Models unavailable',
-      'chat.selectModel': 'Select model',
-      'chat.modelsEmpty': 'No models available',
-      'chat.noModel': 'No Harness model is available. Connect a model and retry, or use a local sketch.',
-      'chat.placeholder': 'Describe how to shape it…',
-      'chat.send': 'Send',
-      'chat.stop': 'Stop generating',
-      'chat.localSketch': 'Use local sketch',
-      'chat.apply': 'Apply to timeline',
-      'chat.discard': 'Discard draft',
-      'chat.applied': 'Applied',
-      'chat.discarded': 'Discarded',
-      'chat.draftCard': 'Animation draft',
-      'chat.generationError': 'Generation failed',
-      'chat.stopped': 'Generation stopped',
-      'chat.draftReady': 'Animation ready.',
-      'chat.localReply': 'A local sketch is ready. Connect a model to refine it further.',
-      'chat.localNote1': 'Local composition and palette',
-      'chat.localNote2': 'Directly editable',
-      'chat.localNote3': 'Continue with chat',
       'tool.exporting': 'Preparing video export…',
       'tool.rendering': 'Rendering video',
       'tool.ready': 'Saved to asset library',
@@ -679,30 +645,16 @@ window.__ModuleLoader__.load({
       'tool.duration': 'Duration',
       'tool.cancelled': 'Cancelled',
       'tool.pending': 'Waiting to export',
-      'chat.refresh': 'Refresh model connection',
-      'chat.upload': 'Upload',
-      'chat.resizeComposer': 'Resize input area',
-      'chat.skill': 'Skill',
-      'chat.skillTitle': 'Use a skill',
-      'chat.skillSearch': 'Search skills',
-      'chat.skillEmpty': 'No skills available',
-      'chat.skillNoMatch': 'No matching skills',
-      'chat.skillLimit': 'Choose up to 2 skills',
-      'chat.reference': 'Reference',
-      'chat.contextTimeline': 'Current timeline',
+      'tool.timelineTitle': 'Timeline edit',
+      'tool.timelineEditing': 'Editing the timeline…',
+      'tool.timelineReady': 'Timeline updated',
+      'tool.timelineFailed': 'Timeline edit failed',
       'chat.dropAsset': 'Drop to attach to the conversation',
       'chat.assetAttached': 'Added to conversation attachments',
       'chat.assetAttachFailed': 'Could not read the asset file',
       'chat.conversationFileImported': 'Conversation file added to the library',
       'chat.conversationFileFailed': 'Could not import the conversation file',
-      'chat.remove': 'Remove',
-      'chat.assistant': 'DeepSeekDesign',
       'chat.localSource': 'Local sketch',
-      'model.default': 'Default',
-      'model.loading': 'Reading models…',
-      'model.reasoning': 'Reasoning',
-      'model.back': 'Back',
-      'activity.composing': 'Generating animation…',
       'timeline.title': 'Timeline',
       'timeline.trackVideo': 'Video',
       'timeline.trackAudio': 'Audio',
@@ -712,6 +664,7 @@ window.__ModuleLoader__.load({
       'timeline.emptyMusic': 'Drop audio or add a score',
       'timeline.addMusic': 'Add score',
       'timeline.split': 'Split at playhead',
+      'timeline.splitOutside': 'Move the playhead inside the selected clip (at least 0.5 s from each edge) to split it.',
       'timeline.undo': 'Undo',
       'timeline.redo': 'Redo',
       'timeline.zoom': 'Timeline zoom',
@@ -768,7 +721,6 @@ window.__ModuleLoader__.load({
       'toast.conversationAdded': 'Conversation file added to timeline',
       'toast.importPartial': 'Some assets could not be imported',
       'toast.applied': 'Draft applied to the timeline',
-      'toast.discarded': 'Draft discarded',
       'toast.audioAdded': 'Audio added to track',
       'toast.musicAdded': 'Score added',
       'toast.saveFailed': 'Could not save locally; this session is still usable.',
@@ -783,15 +735,12 @@ window.__ModuleLoader__.load({
       'toast.mediaSessionOnly': 'Local media storage is unavailable. Imported media is only available this session.',
       'toast.exported': 'Video exported',
       'toast.exportedLibrary': 'Video exported and added to the library',
-      'toast.referenceLimit': 'Use up to 2 skills',
       'toast.fileUnsupported': 'Unsupported file type',
       'toast.fileTooLarge': 'File is too large',
       'toast.audioDecode': 'Audio could not be decoded',
       'toast.videoDecode': 'Video could not be read',
       'toast.imageDecode': 'Image could not be read',
       'error.generic': 'Something went wrong.',
-      'error.request': 'The model request failed.',
-      'error.parse': 'The model response could not be read as animation.',
       'media.videoRef': 'Video reference',
       'media.imageRef': 'Image reference',
       'media.audioRef': 'Audio',
@@ -938,22 +887,6 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function pickPalette(prompt, seed) {
-      const text = String(prompt ?? '').toLowerCase();
-      if (/sunset|sunrise|warm|日落|黄昏|暖|夕阳/.test(text)) return ['#1b120e', '#ff9d5c', '#ffd6a0', '#fff4e8'];
-      if (/night|star|space|夜|星|宇宙/.test(text)) return ['#06080f', '#4776ff', '#7fd3ff', '#eef4ff'];
-      if (/forest|green|自然|森林|叶/.test(text)) return ['#07120f', '#36a47a', '#a6e3c0', '#f2fff8'];
-      if (/technology|cyber|code|科技|代码|赛博/.test(text)) return ['#05080d', '#2d7dff', '#78e7ff', '#edf8ff'];
-      if (/ocean|sea|wave|海|浪|水/.test(text)) return ['#07141c', '#2f81c9', '#c5e5ea', '#f4f3ea'];
-      const palettes = [
-        ['#0d141b', '#3f8af7', '#d6b98c', '#f6f1e7'],
-        ['#121017', '#8e7dff', '#f0a8c2', '#f8f2ff'],
-        ['#111411', '#78b892', '#d9d2b4', '#f7f5ea'],
-        ['#151013', '#e47955', '#e9bd91', '#fff3e8'],
-      ];
-      return palettes[seed % palettes.length];
-    }
-
     function normalizePalette(input, fallback) {
       const values = Array.isArray(input)
         ? input.filter((color) => typeof color === 'string' && HEX_COLOR.test(color)).slice(0, 4)
@@ -1013,51 +946,6 @@ window.__ModuleLoader__.load({
       return null;
     }
 
-    function sceneTypeFromPrompt(prompt) {
-      const text = String(prompt ?? '').toLowerCase();
-      if (/wave|sea|ocean|海|浪|水/.test(text)) return ['coast', 'waves', 'sun'];
-      if (/sun|light|光|日落|日出/.test(text)) return ['sun', 'glass', 'coast'];
-      if (/type|title|字|标题|排版/.test(text)) return ['type', 'grid', 'glass'];
-      if (/space|night|star|星|夜|宇宙/.test(text)) return ['orbit', 'glass', 'grid'];
-      if (/grid|code|tech|代码|科技/.test(text)) return ['grid', 'type', 'orbit'];
-      return ['glass', 'waves', 'type'];
-    }
-
-    function localSketch(prompt, localeId) {
-      const seed = hashString(prompt || 'deepseek-design');
-      const palette = pickPalette(prompt, seed);
-      const kinds = sceneTypeFromPrompt(prompt);
-      const titles = [
-        (String(prompt || '').trim().split(/[\n。.!?！？]/)[0] || '').slice(0, 18),
-        '',
-        '',
-      ];
-      const scenes = kinds.map((type, index) => ({
-        type,
-        title: titles[index] || '',
-        subtitle: '',
-        duration: index === kinds.length - 1 ? 4 : 5,
-        intensity: 0.35 + (seed % 40) / 100,
-        seed: (seed + index * 977) % 2_147_483_647,
-      }));
-      return {
-        title: pickText(localeId, 'chat.localSource'),
-        palette,
-        scenes,
-      };
-    }
-
-    function localGenerationText(localeId) {
-      return {
-        reply: pickText(localeId, 'chat.localReply'),
-        notes: [
-          pickText(localeId, 'chat.localNote1'),
-          pickText(localeId, 'chat.localNote2'),
-          pickText(localeId, 'chat.localNote3'),
-        ],
-      };
-    }
-
     function trackClips(timeline, track) {
       return Array.isArray(timeline?.[track]) ? timeline[track] : [];
     }
@@ -1095,6 +983,32 @@ window.__ModuleLoader__.load({
 
     function hasVideo(timeline) {
       return trackClips(timeline, 'video').some((clip) => Number(clip.duration) > 0.05);
+    }
+
+    /**
+     * Timeline clips whose media bytes are gone (IndexedDB loss, a restore whose
+     * bytes were deleted, a corrupt document). Exporting those would silently
+     * record black frames, so the UI blocks it and names the reason (BUG-20).
+     */
+    function missingTimelineMediaClips(timeline, assets) {
+      const byId = new Map((Array.isArray(assets) ? assets : [])
+        .filter((asset) => asset !== null && typeof asset === 'object' && typeof asset.id === 'string')
+        .map((asset) => [asset.id, asset]));
+      const missing = [];
+      for (const track of ['video', 'audio', 'music']) {
+        for (const clip of trackClips(timeline, track)) {
+          if (typeof clip.assetId !== 'string' || clip.assetId.length === 0) continue;
+          const asset = byId.get(clip.assetId);
+          if (asset === undefined || asset.missing === true) {
+            missing.push({ track, id: clip.id, assetId: clip.assetId, name: typeof clip.name === 'string' ? clip.name : '' });
+          }
+        }
+      }
+      return missing;
+    }
+
+    function missingTimelineVideoClips(timeline, assets) {
+      return missingTimelineMediaClips(timeline, assets).filter((clip) => clip.track === 'video');
     }
 
     function overlaps(start, duration, clip, ignoreId) {
@@ -1401,24 +1315,117 @@ window.__ModuleLoader__.load({
 
     const CSS_BASE = `
       .dsd-root {
-        /* Fixed dark palette aligned to the Harness dark theme. */
-        --dsd-bg: #151517;
-        --dsd-bg-deep: #0f1115;
-        --dsd-panel: #1b1b1c;
-        --dsd-panel-2: #232324;
-        --dsd-raised: #2c2c2e;
-        --dsd-glass: rgba(35, 35, 36, 0.96);
-        --dsd-line: rgba(255, 255, 255, 0.059);
-        --dsd-line-strong: rgba(255, 255, 255, 0.16);
-        --dsd-text: #f9fafb;
-        --dsd-text-2: #cfd3d6;
-        --dsd-text-3: #adb2b8;
-        --dsd-blue: #5686fe;
-        --dsd-blue-light: #7aaaff;
+        /* Light palette, active unless the Host marks the live palette
+           dark with body[data-ds-dark-theme] (Harness Appearance owns the
+           choice; this plugin never owns a theme toggle). */
+        color-scheme: light;
+        --dsd-bg: #fbfbfc;
+        --dsd-bg-deep: #f2f3f5;
+        --dsd-panel: #ffffff;
+        --dsd-panel-2: #f5f6f8;
+        --dsd-raised: #eceef1;
+        --dsd-glass: rgba(255, 255, 255, 0.96);
+        --dsd-line: rgba(0, 0, 0, 0.06);
+        --dsd-line-strong: rgba(0, 0, 0, 0.15);
+        --dsd-divider: rgba(23, 25, 28, 0.08);
+        --dsd-text: #17191c;
+        --dsd-text-2: #4b5057;
+        --dsd-text-3: #666c74;
+        --dsd-previewbar-bg: #f5f6f8;
+        --dsd-blue: #3f6fe4;
+        --dsd-blue-light: #2f5fd8;
         --dsd-blue-soft: color-mix(in srgb, var(--dsd-blue) 16%, transparent);
-        --dsd-green: #22c55e;
-        --dsd-red: #f25a5a;
-        --dsd-warn: #f59e0b;
+        --dsd-green: #13804a;
+        --dsd-red: #c8393f;
+        --dsd-warn: #a05f07;
+        --dsd-ink-rgb: 23, 25, 28;
+        --dsd-blue-rgb: 63, 111, 228;
+        --dsd-blue-light-rgb: 47, 95, 216;
+        --dsd-green-rgb: 19, 128, 74;
+        --dsd-red-rgb: 200, 57, 63;
+        --dsd-warn-soft-rgb: 169, 101, 8;
+        --dsd-scroll-thumb: rgba(23, 25, 28, 0.18);
+        --dsd-scroll-thumb-hover: rgba(23, 25, 28, 0.28);
+        --dsd-selection-ink: #17191c;
+        --dsd-hover-ink: #17191c;
+        --dsd-shadow-1: rgba(15, 23, 42, 0.1);
+        --dsd-shadow-2: rgba(15, 23, 42, 0.14);
+        --dsd-shadow-3: rgba(15, 23, 42, 0.2);
+        --dsd-media-shadow: rgba(0, 0, 0, 0.55);
+        --dsd-clip-label-shadow: rgba(255, 255, 255, 0.8);
+        --dsd-primary-ink: #ffffff;
+        --dsd-primary-ink-soft: #1c3a8c;
+        --dsd-primary-ink-hover: #12295f;
+        --dsd-primary-fill-a: #3f6fe4;
+        --dsd-primary-fill-b: #2f5fd8;
+        --dsd-primary-glow: rgba(63, 111, 228, 0.22);
+        --dsd-danger-ink: #7d1a20;
+        --dsd-danger-ink-soft: #a12a31;
+        --dsd-danger-icon: #b02b33;
+        --dsd-danger-icon-hover: #b02b33;
+        --dsd-success-ink: #0b5c34;
+        --dsd-warn-ink: #7a4a05;
+        --dsd-muted-ink: #5e6b7a;
+        --dsd-muted-ink-2: #5f6b7c;
+        --dsd-lane-icon: #667085;
+        --dsd-audio-ink: #13804a;
+        --dsd-blue-ink-soft: #1d3a8c;
+        --dsd-blue-ink: #1d4ed8;
+        --dsd-blue-soft-ink: #3a5fbe;
+        --dsd-blue-soft-ink-hover: #1d3a8f;
+        --dsd-badge-ink: #1c3a8c;
+        --dsd-importbusy-ink: #1c3a8c;
+        --dsd-importbusy-bg: rgba(255, 255, 255, 0.97);
+        --dsd-dropmask-ink: #17408f;
+        --dsd-dropmask-bg: rgba(235, 241, 250, 0.92);
+        --dsd-chat-dropmask-bg: rgba(238, 242, 248, 0.9);
+        --dsd-missing-ink: #7d8794;
+        --dsd-thumb-bg: #e9ecf0;
+        --dsd-media-ink: #f2f6fb;
+        --dsd-media-ink-muted: #eaf0f7;
+        --dsd-media-ink-soft: rgba(241, 247, 255, 0.82);
+        --dsd-media-badge-ink: #d8eaff;
+        --dsd-media-badge-bg: rgba(8, 15, 25, 0.62);
+        --dsd-media-chip-bg: rgba(4, 7, 11, 0.65);
+        --dsd-media-control-bg: rgba(15, 17, 21, 0.78);
+        --dsd-media-caption-bg: rgba(5, 8, 12, 0.5);
+        --dsd-media-danger-bg: rgba(200, 57, 63, 0.85);
+        --dsd-clip-bg: #e9edf3;
+        --dsd-clip-video-bg: #e3e9f1;
+        --dsd-clip-thumb-bg: #dfe6ef;
+        --dsd-clip-ink: #17191c;
+        --dsd-clip-duration-ink: rgba(23, 25, 28, 0.55);
+        --dsd-clip-label-fade: rgba(255, 255, 255, 0.8);
+        --dsd-clip-video-fade: rgba(7, 10, 14, 0.78);
+        --dsd-clip-audio-bg: rgba(19, 128, 74, 0.1);
+        --dsd-clip-linked-bg: rgba(19, 128, 74, 0.08);
+        --dsd-clip-music-bg: rgba(63, 111, 228, 0.08);
+        --dsd-clip-wave-audio: rgba(19, 128, 74, 0.85);
+        --dsd-clip-wave-audio-linked: rgba(19, 128, 74, 0.82);
+        --dsd-clip-wave-music: rgba(47, 95, 216, 0.82);
+        --dsd-clip-selected-line: rgba(47, 95, 216, 0.9);
+        --dsd-trim-handle: rgba(47, 95, 216, 0.85);
+        --dsd-trim-handle-hover: #1d4ed8;
+        --dsd-trim-handle-ring: rgba(47, 95, 216, 0.3);
+        --dsd-playhead: #2f5fd8;
+        --dsd-playhead-glow: rgba(47, 95, 216, 0.25);
+        --dsd-playhead-ring: #fbfbfc;
+        --dsd-transport-bg: rgba(255, 255, 255, 0.86);
+        --dsd-popover-bg: rgba(255, 255, 255, 0.97);
+        --dsd-toast-bg: rgba(255, 255, 255, 0.97);
+        --dsd-toast-ink: #17191c;
+        --dsd-drawer-scrim: rgba(15, 23, 42, 0.18);
+        --dsd-progress-a: #3f6fe4;
+        --dsd-progress-b: #1f8ac0;
+        --dsd-progress-glow: rgba(63, 111, 228, 0.28);
+        --dsd-range-track: rgba(23, 25, 28, 0.14);
+        --dsd-range-thumb-bg: #ffffff;
+        --dsd-range-thumb-line: rgba(47, 95, 216, 0.65);
+        --dsd-toggle-track: rgba(23, 25, 28, 0.16);
+        --dsd-toggle-knob: #ffffff;
+        --dsd-toggle-knob-on: #ffffff;
+        --dsd-wave-audio: #13804a;
+        /* Structural tokens (identical in both palettes). */
         --dsd-radius-xl: 14px;
         --dsd-radius-lg: 12px;
         --dsd-radius-md: 10px;
@@ -1428,7 +1435,6 @@ window.__ModuleLoader__.load({
         --dsd-chat-w: clamp(340px, 31%, 440px);
         --dsd-timeline-h: 292px;
         --dsd-previewbar-h: 42px;
-        --dsd-previewbar-bg: #232324;
         box-sizing: border-box;
         height: 100%;
         width: 100%;
@@ -1443,13 +1449,132 @@ window.__ModuleLoader__.load({
         font-family: var(--dsh-font-family-text, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif);
         font-size: 13px;
         line-height: 1.45;
-        color-scheme: dark;
         -webkit-font-smoothing: antialiased;
         text-rendering: optimizeLegibility;
         container-type: inline-size;
       }
+      body[data-ds-dark-theme] .dsd-root {
+        /* Dark palette: the V1.0.0 values, kept exactly. */
+        color-scheme: dark;
+        --dsd-bg: #151517;
+        --dsd-bg-deep: #0f1115;
+        --dsd-panel: #1b1b1c;
+        --dsd-panel-2: #232324;
+        --dsd-raised: #2c2c2e;
+        --dsd-glass: rgba(35, 35, 36, 0.96);
+        --dsd-line: rgba(255, 255, 255, 0.059);
+        --dsd-line-strong: rgba(255, 255, 255, 0.16);
+        --dsd-divider: rgba(255, 255, 255, 0.08);
+        --dsd-text: #f9fafb;
+        --dsd-text-2: #cfd3d6;
+        --dsd-text-3: #adb2b8;
+        --dsd-previewbar-bg: #232324;
+        --dsd-blue: #5686fe;
+        --dsd-blue-light: #7aaaff;
+        --dsd-blue-soft: color-mix(in srgb, var(--dsd-blue) 16%, transparent);
+        --dsd-green: #22c55e;
+        --dsd-red: #f25a5a;
+        --dsd-warn: #f59e0b;
+        --dsd-ink-rgb: 255, 255, 255;
+        --dsd-blue-rgb: 86, 134, 254;
+        --dsd-blue-light-rgb: 122, 170, 255;
+        --dsd-green-rgb: 34, 197, 94;
+        --dsd-red-rgb: 242, 90, 90;
+        --dsd-warn-soft-rgb: 234, 192, 109;
+        --dsd-scroll-thumb: rgba(255, 255, 255, 0.14);
+        --dsd-scroll-thumb-hover: rgba(255, 255, 255, 0.22);
+        --dsd-selection-ink: #ffffff;
+        --dsd-hover-ink: #ffffff;
+        --dsd-shadow-1: rgba(0, 0, 0, 0.3);
+        --dsd-shadow-2: rgba(0, 0, 0, 0.4);
+        --dsd-shadow-3: rgba(0, 0, 0, 0.55);
+        --dsd-media-shadow: rgba(0, 0, 0, 0.55);
+        --dsd-clip-label-shadow: rgba(0, 0, 0, 0.55);
+        --dsd-primary-ink: #ffffff;
+        --dsd-primary-ink-soft: #dbeafe;
+        --dsd-primary-ink-hover: #f2f7ff;
+        --dsd-primary-fill-a: #6f9dff;
+        --dsd-primary-fill-b: #4f7ff0;
+        --dsd-primary-glow: rgba(47, 112, 234, 0.28);
+        --dsd-danger-ink: #ffe3e5;
+        --dsd-danger-ink-soft: #f6b8bd;
+        --dsd-danger-icon: #ef8f98;
+        --dsd-danger-icon-hover: #ffb9be;
+        --dsd-success-ink: #bfe8d4;
+        --dsd-warn-ink: #e8d1a2;
+        --dsd-muted-ink: #96a5b8;
+        --dsd-muted-ink-2: #8290a2;
+        --dsd-lane-icon: #748092;
+        --dsd-audio-ink: #7f9a8d;
+        --dsd-blue-ink-soft: #cfe2fb;
+        --dsd-blue-ink: #9fc8ff;
+        --dsd-blue-soft-ink: #7b9ac8;
+        --dsd-blue-soft-ink-hover: #bcd8ff;
+        --dsd-badge-ink: #bcd5ff;
+        --dsd-importbusy-ink: #c4d9fb;
+        --dsd-importbusy-bg: rgba(35, 35, 36, 0.95);
+        --dsd-dropmask-ink: #d6e8ff;
+        --dsd-dropmask-bg: rgba(11, 21, 34, 0.8);
+        --dsd-chat-dropmask-bg: rgba(15, 20, 30, 0.76);
+        --dsd-missing-ink: #4c5868;
+        --dsd-thumb-bg: #1d2229;
+        --dsd-media-ink: #f2f6fb;
+        --dsd-media-ink-muted: #eaf0f7;
+        --dsd-media-ink-soft: rgba(241, 247, 255, 0.82);
+        --dsd-media-badge-ink: #d8eaff;
+        --dsd-media-badge-bg: rgba(8, 15, 25, 0.62);
+        --dsd-media-chip-bg: rgba(4, 7, 11, 0.65);
+        --dsd-media-control-bg: rgba(15, 17, 21, 0.78);
+        --dsd-media-caption-bg: rgba(5, 8, 12, 0.5);
+        --dsd-media-danger-bg: rgba(240, 106, 119, 0.8);
+        --dsd-clip-bg: #20252d;
+        --dsd-clip-video-bg: #1c222a;
+        --dsd-clip-thumb-bg: #1a2028;
+        --dsd-clip-ink: #eef4fb;
+        --dsd-clip-duration-ink: rgba(235, 244, 255, 0.6);
+        --dsd-clip-label-fade: rgba(8, 12, 13, 0.65);
+        --dsd-clip-video-fade: rgba(7, 10, 14, 0.78);
+        --dsd-clip-audio-bg: rgba(31, 55, 45, 0.86);
+        --dsd-clip-linked-bg: rgba(28, 49, 41, 0.68);
+        --dsd-clip-music-bg: rgba(27, 40, 63, 0.88);
+        --dsd-clip-wave-audio: rgba(128, 228, 180, 0.72);
+        --dsd-clip-wave-audio-linked: rgba(128, 228, 180, 0.55);
+        --dsd-clip-wave-music: rgba(124, 174, 255, 0.7);
+        --dsd-clip-selected-line: rgba(104, 166, 255, 0.92);
+        --dsd-trim-handle: rgba(218, 236, 255, 0.7);
+        --dsd-trim-handle-hover: #ffffff;
+        --dsd-trim-handle-ring: rgba(24, 51, 87, 0.4);
+        --dsd-playhead: #7aaaff;
+        --dsd-playhead-glow: rgba(122, 170, 255, 0.38);
+        --dsd-playhead-ring: #111318;
+        --dsd-transport-bg: rgba(35, 35, 36, 0.7);
+        --dsd-popover-bg: rgba(48, 49, 54, 0.92);
+        --dsd-toast-bg: rgba(48, 49, 54, 0.94);
+        --dsd-toast-ink: #e7edf6;
+        --dsd-drawer-scrim: rgba(3, 5, 8, 0.38);
+        --dsd-progress-a: #3f8af7;
+        --dsd-progress-b: #77d9ff;
+        --dsd-progress-glow: rgba(86, 134, 254, 0.45);
+        --dsd-range-track: rgba(255, 255, 255, 0.13);
+        --dsd-range-thumb-bg: #dbe9ff;
+        --dsd-range-thumb-line: rgba(32, 77, 150, 0.72);
+        --dsd-toggle-track: rgba(255, 255, 255, 0.12);
+        --dsd-toggle-knob: #d7e2f0;
+        --dsd-toggle-knob-on: #ffffff;
+        --dsd-wave-audio: #76d9ae;
+        /* Structural tokens (identical in both palettes). */
+        --dsd-radius-xl: 14px;
+        --dsd-radius-lg: 12px;
+        --dsd-radius-md: 10px;
+        --dsd-radius-sm: 8px;
+        --dsd-topbar-h: 56px;
+        --dsd-assets-w: clamp(220px, 17%, 280px);
+        --dsd-chat-w: clamp(340px, 31%, 440px);
+        --dsd-timeline-h: 292px;
+        --dsd-previewbar-h: 42px;
+      }
       .dsd-root *, .dsd-root *::before, .dsd-root *::after { box-sizing: border-box; }
-      .dsd-root ::selection { background: rgba(86, 134, 254, 0.35); color: #fff; }
+      .dsd-root ::selection { background: rgba(var(--dsd-blue-rgb), 0.35); color: var(--dsd-selection-ink); }
       .dsd-root button, .dsd-root input, .dsd-root textarea { font: inherit; color: inherit; }
       .dsd-root button { border: 0; background: transparent; padding: 0; cursor: pointer; }
       .dsd-root button:disabled { cursor: default; opacity: 0.38; }
@@ -1461,11 +1586,11 @@ window.__ModuleLoader__.load({
       .dsd-root input::placeholder, .dsd-root textarea::placeholder { color: var(--dsd-text-3); opacity: 1; }
       .dsd-root svg { display: block; flex: none; }
       .dsd-root [hidden] { display: none !important; }
-      .dsd-root * { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.14) transparent; }
+      .dsd-root * { scrollbar-width: thin; scrollbar-color: var(--dsd-scroll-thumb) transparent; }
       .dsd-root *::-webkit-scrollbar { width: 6px; height: 6px; }
       .dsd-root *::-webkit-scrollbar-track { background: transparent; }
-      .dsd-root *::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
-      .dsd-root *::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }
+      .dsd-root *::-webkit-scrollbar-thumb { background: var(--dsd-scroll-thumb); border-radius: 999px; }
+      .dsd-root *::-webkit-scrollbar-thumb:hover { background: var(--dsd-scroll-thumb-hover); }
       .dsd-icon { color: currentColor; }
       .dsd-wordmark {
         display: flex;
@@ -1589,7 +1714,7 @@ window.__ModuleLoader__.load({
         min-width: 0;
       }
       .dsd-project-row:hover { background: var(--dsd-panel-2); }
-      .dsd-project-row.is-active { background: rgba(86, 134, 254, 0.12); }
+      .dsd-project-row.is-active { background: rgba(var(--dsd-blue-rgb), 0.12); }
       .dsd-project-row-main {
         min-width: 0;
         flex: 1;
@@ -1630,7 +1755,7 @@ window.__ModuleLoader__.load({
       }
       .dsd-project-row:hover .dsd-project-row-delete,
       .dsd-project-row-delete:focus-visible { opacity: 1; }
-      .dsd-project-row-delete:hover { color: var(--dsd-red); background: rgba(239, 68, 68, 0.12); }
+      .dsd-project-row-delete:hover { color: var(--dsd-red); background: rgba(var(--dsd-red-rgb), 0.12); }
       .dsd-project-empty {
         padding: 12px 8px;
         color: var(--dsd-text-3);
@@ -1638,7 +1763,7 @@ window.__ModuleLoader__.load({
         text-align: center;
       }
       .dsd-project-new { color: var(--dsd-text); }
-      .dsd-project-sep { height: 1px; margin: 4px 6px; background: rgba(127, 127, 127, 0.18); }
+      .dsd-project-sep { height: 1px; margin: 4px 6px; background: var(--dsd-line-strong); }
       .dsd-save {
         display: inline-flex;
         align-items: center;
@@ -1647,10 +1772,10 @@ window.__ModuleLoader__.load({
         font-size: 10.5px;
         white-space: nowrap;
       }
-      .dsd-save.is-saved { color: #96a5b8; }
+      .dsd-save.is-saved { color: var(--dsd-muted-ink); }
       .dsd-save.is-error { color: var(--dsd-red); }
       .dsd-savedot { width: 5px; height: 5px; border-radius: 50%; background: var(--dsd-text-3); }
-      .dsd-save.is-saved .dsd-savedot { background: var(--dsd-green); box-shadow: 0 0 8px rgba(34, 197, 94, 0.42); }
+      .dsd-save.is-saved .dsd-savedot { background: var(--dsd-green); box-shadow: 0 0 8px rgba(var(--dsd-green-rgb), 0.42); }
       .dsd-save.is-saving .dsd-savedot { background: var(--dsd-blue-light); animation: dsd-pulse 1.2s ease-in-out infinite; }
       .dsd-save.is-error .dsd-savedot { background: var(--dsd-red); }
       .dsd-save-action { flex: none; height: 32px; padding: 0 4px; gap: 6px; }
@@ -1674,18 +1799,18 @@ window.__ModuleLoader__.load({
         white-space: nowrap;
         transition: color 160ms ease, background 160ms ease, border-color 160ms ease;
       }
-      .dsd-topaction:hover:not(:disabled) { color: var(--dsd-text); background: rgba(255, 255, 255, 0.06); border-color: var(--dsd-line); }
+      .dsd-topaction:hover:not(:disabled) { color: var(--dsd-text); background: rgba(var(--dsd-ink-rgb), 0.06); border-color: var(--dsd-line); }
       .dsd-topaction .dsd-icon { color: var(--dsd-text-3); }
       .dsd-topaction:hover:not(:disabled) .dsd-icon { color: var(--dsd-text-2); }
       .dsd-topaction.is-primary {
-        color: #dbeafe;
-        background: rgba(86, 134, 254, 0.14);
-        border-color: rgba(122, 170, 255, 0.24);
+        color: var(--dsd-primary-ink-soft);
+        background: rgba(var(--dsd-blue-rgb), 0.14);
+        border-color: rgba(var(--dsd-blue-light-rgb), 0.24);
       }
-      .dsd-topaction.is-primary:hover:not(:disabled) { color: #f2f7ff; background: rgba(86, 134, 254, 0.22); border-color: rgba(122, 170, 255, 0.36); }
+      .dsd-topaction.is-primary:hover:not(:disabled) { color: var(--dsd-primary-ink-hover); background: rgba(var(--dsd-blue-rgb), 0.22); border-color: rgba(var(--dsd-blue-light-rgb), 0.36); }
       .dsd-topaction.is-primary .dsd-icon { color: var(--dsd-blue-light); }
-      .dsd-topaction.is-danger:hover:not(:disabled) { color: #ffe3e5; background: rgba(242, 90, 90, 0.15); border-color: rgba(242, 90, 90, 0.28); }
-      .dsd-topaction.is-danger:hover:not(:disabled) .dsd-icon { color: #ffb9be; }
+      .dsd-topaction.is-danger:hover:not(:disabled) { color: var(--dsd-danger-ink); background: rgba(var(--dsd-red-rgb), 0.15); border-color: rgba(var(--dsd-red-rgb), 0.28); }
+      .dsd-topaction.is-danger:hover:not(:disabled) .dsd-icon { color: var(--dsd-danger-icon-hover); }
 
       .dsd-iconbtn {
         width: 28px; height: 28px;
@@ -1695,7 +1820,7 @@ window.__ModuleLoader__.load({
         color: var(--dsd-text-2);
         transition: color 160ms ease, background 160ms ease;
       }
-      .dsd-iconbtn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.065); color: var(--dsd-text); }
+      .dsd-iconbtn:hover:not(:disabled) { background: rgba(var(--dsd-ink-rgb), 0.065); color: var(--dsd-text); }
       .dsd-primary {
         display: inline-flex;
         align-items: center;
@@ -1704,10 +1829,10 @@ window.__ModuleLoader__.load({
         height: 30px;
         padding: 0 13px;
         border-radius: 8px;
-        color: #fff;
-        background: linear-gradient(180deg, #6f9dff, #4f7ff0);
-        border: 0.5px solid rgba(255, 255, 255, 0.15);
-        box-shadow: 0 5px 16px rgba(47, 112, 234, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+        color: var(--dsd-primary-ink);
+        background: linear-gradient(180deg, var(--dsd-primary-fill-a), var(--dsd-primary-fill-b));
+        border: 0.5px solid rgba(var(--dsd-ink-rgb), 0.15);
+        box-shadow: 0 5px 16px var(--dsd-primary-glow), inset 0 1px 0 rgba(var(--dsd-ink-rgb), 0.22);
         font-size: 11.5px;
         font-weight: 550;
       }
@@ -1718,10 +1843,10 @@ window.__ModuleLoader__.load({
         height: 30px; padding: 0 11px;
         border-radius: 8px;
         color: var(--dsd-text);
-        background: rgba(255, 255, 255, 0.055);
+        background: rgba(var(--dsd-ink-rgb), 0.055);
         border: 0.5px solid var(--dsd-line);
       }
-      .dsd-softbtn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.085); }
+      .dsd-softbtn:hover:not(:disabled) { background: rgba(var(--dsd-ink-rgb), 0.085); }
       .dsd-narrowonly { display: none !important; }
       .dsd-drawer-backdrop { display: none; }
       .dsd-spin { animation: dsd-spin 0.9s linear infinite; }
@@ -1832,12 +1957,12 @@ window.__ModuleLoader__.load({
         font-size: 10.5px;
         white-space: nowrap;
       }
-      .dsd-assetaction:hover:not(:disabled) { color: var(--dsd-text); background: rgba(255, 255, 255, 0.06); border-color: var(--dsd-line); }
+      .dsd-assetaction:hover:not(:disabled) { color: var(--dsd-text); background: rgba(var(--dsd-ink-rgb), 0.06); border-color: var(--dsd-line); }
       .dsd-assetaction:disabled { opacity: 0.35; }
-      .dsd-assetaction.is-danger { color: #f2b7bc; }
-      .dsd-assetaction.is-danger:hover:not(:disabled) { color: #ffe3e5; background: rgba(242, 90, 90, 0.14); border-color: rgba(242, 90, 90, 0.24); }
+      .dsd-assetaction.is-danger { color: var(--dsd-danger-ink-soft); }
+      .dsd-assetaction.is-danger:hover:not(:disabled) { color: var(--dsd-danger-ink); background: rgba(var(--dsd-red-rgb), 0.14); border-color: rgba(var(--dsd-red-rgb), 0.24); }
       .dsd-assetaction .dsd-icon { color: var(--dsd-text-3); }
-      .dsd-assetaction.is-danger .dsd-icon { color: #ef8f98; }
+      .dsd-assetaction.is-danger .dsd-icon { color: var(--dsd-danger-icon); }
       .dsd-filterwrap { position: relative; flex: none; padding: 10px 0 9px; }
       .dsd-filterbtn {
         width: 100%;
@@ -1892,10 +2017,10 @@ window.__ModuleLoader__.load({
         position: fixed;
         z-index: 6;
         pointer-events: none;
-        border: 1px solid rgba(122, 170, 255, 0.85);
-        background: rgba(86, 134, 254, 0.16);
+        border: 1px solid rgba(var(--dsd-blue-light-rgb), 0.85);
+        background: rgba(var(--dsd-blue-rgb), 0.16);
         border-radius: 4px;
-        box-shadow: 0 0 0 1px rgba(86, 134, 254, 0.16);
+        box-shadow: 0 0 0 1px rgba(var(--dsd-blue-rgb), 0.16);
       }
       .dsd-gallery { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
       .dsd-asset-card {
@@ -1914,12 +2039,12 @@ window.__ModuleLoader__.load({
       .dsd-chatpanelhead { height: var(--dsd-previewbar-h); flex: none; display: flex; align-items: center; gap: 7px; padding: 0 13px; border-bottom: 1px solid var(--dsd-line); color: var(--dsd-text-2); font-size: 11.5px; font-weight: 550; }
       .dsd-chatpanelhead .dsd-icon { color: var(--dsd-blue-light); }
       .dsd-chatpanelbody { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-      .dsd-chatpanel.is-drop-target { box-shadow: inset 0 0 0 1px rgba(122, 170, 255, 0.7); }
+      .dsd-chatpanel.is-drop-target { box-shadow: inset 0 0 0 1px rgba(var(--dsd-blue-light-rgb), 0.7); }
       .dsd-chat-dropmask {
         position: absolute; inset: 0; z-index: 30; pointer-events: none;
         display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
         color: var(--dsd-blue-light); font-size: 12px;
-        background: rgba(15, 20, 30, 0.76); backdrop-filter: blur(5px);
+        background: var(--dsd-chat-dropmask-bg); backdrop-filter: blur(5px);
       }
       .dsd-chat-dropmask .dsd-icon { width: 22px; height: 22px; }
       [data-dsd-conversation-file] { cursor: grab; }
@@ -1936,7 +2061,7 @@ window.__ModuleLoader__.load({
         border-radius: 10px;
         background: var(--dsd-panel-2);
         border: 1px solid var(--dsd-line-strong);
-        box-shadow: 0 18px 52px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+        box-shadow: 0 18px 52px var(--dsd-shadow-3), inset 0 1px 0 rgba(var(--dsd-ink-rgb), 0.04);
         animation: dsd-menu-in 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
       }
       .dsd-contextitem {
@@ -1951,11 +2076,11 @@ window.__ModuleLoader__.load({
         font-size: 12px;
         text-align: left;
       }
-      .dsd-contextitem:hover { color: var(--dsd-text); background: rgba(255, 255, 255, 0.06); }
-      .dsd-contextitem.is-danger { color: #f6b8bd; }
-      .dsd-contextitem.is-danger:hover { color: #ffe3e5; background: rgba(242, 90, 90, 0.14); }
+      .dsd-contextitem:hover { color: var(--dsd-text); background: rgba(var(--dsd-ink-rgb), 0.06); }
+      .dsd-contextitem.is-danger { color: var(--dsd-danger-ink-soft); }
+      .dsd-contextitem.is-danger:hover { color: var(--dsd-danger-ink); background: rgba(var(--dsd-red-rgb), 0.14); }
       .dsd-contextitem .dsd-icon { color: var(--dsd-text-3); }
-      .dsd-contextitem.is-danger .dsd-icon { color: #f08a94; }
+      .dsd-contextitem.is-danger .dsd-icon { color: var(--dsd-danger-icon); }
       .dsd-contextmeta { padding: 5px 9px 4px; color: var(--dsd-text-3); font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .dsd-asset-delete {
         position: absolute;
@@ -1967,9 +2092,9 @@ window.__ModuleLoader__.load({
         border-radius: 6px;
         display: grid;
         place-items: center;
-        color: #f2f6fb;
-        background: rgba(15, 17, 21, 0.78);
-        border: 0.5px solid rgba(255, 255, 255, 0.18);
+        color: var(--dsd-media-ink);
+        background: var(--dsd-media-control-bg);
+        border: 0.5px solid rgba(var(--dsd-ink-rgb), 0.18);
         backdrop-filter: blur(10px);
         opacity: 0;
         pointer-events: none;
@@ -1980,12 +2105,12 @@ window.__ModuleLoader__.load({
         opacity: 1;
         pointer-events: auto;
       }
-      .dsd-asset-delete:hover { background: rgba(240, 106, 119, 0.8); }
+      .dsd-asset-delete:hover { background: var(--dsd-media-danger-bg); }
       @media (hover: none) {
         .dsd-asset-delete { opacity: 1; pointer-events: auto; }
       }
-      .dsd-asset-card:hover { background: rgba(255, 255, 255, 0.025); transform: translateY(-1px); }
-      .dsd-asset-card.is-selected { border-color: rgba(92, 155, 255, 0.75); background: rgba(86, 134, 254, 0.055); box-shadow: 0 0 0 2px rgba(86, 134, 254, 0.1); }
+      .dsd-asset-card:hover { background: rgba(var(--dsd-ink-rgb), 0.025); transform: translateY(-1px); }
+      .dsd-asset-card.is-selected { border-color: rgba(var(--dsd-blue-light-rgb), 0.75); background: rgba(var(--dsd-blue-rgb), 0.055); box-shadow: 0 0 0 2px rgba(var(--dsd-blue-rgb), 0.1); }
       .dsd-asset-card.is-selected .dsd-asset-thumb { border-color: transparent; }
       .dsd-asset-thumb {
         aspect-ratio: 16 / 9;
@@ -1993,12 +2118,12 @@ window.__ModuleLoader__.load({
         border-radius: 9px;
         overflow: hidden;
         position: relative;
-        background: #1d2229;
+        background: var(--dsd-thumb-bg);
         border: 0.5px solid var(--dsd-line);
       }
       .dsd-asset-thumb img, .dsd-asset-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
       .dsd-asset-thumb canvas { width: 100%; height: 100%; display: block; }
-      .dsd-asset-thumb .dsd-thumb-tint { position: absolute; inset: 0; box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.06); pointer-events: none; }
+      .dsd-asset-thumb .dsd-thumb-tint { position: absolute; inset: 0; box-shadow: inset 0 0 0 0.5px rgba(var(--dsd-ink-rgb), 0.06); pointer-events: none; }
       .dsd-asset-badge {
         position: absolute;
         left: 6px;
@@ -2009,14 +2134,14 @@ window.__ModuleLoader__.load({
         height: 17px;
         padding: 0 6px;
         border-radius: 999px;
-        color: #d8eaff;
-        background: rgba(8, 15, 25, 0.62);
-        border: 0.5px solid rgba(255, 255, 255, 0.15);
+        color: var(--dsd-media-badge-ink);
+        background: var(--dsd-media-badge-bg);
+        border: 0.5px solid rgba(var(--dsd-ink-rgb), 0.15);
         backdrop-filter: blur(12px);
         font-size: 9px;
         letter-spacing: 0.01em;
       }
-      .dsd-asset-badge.is-draft { color: #dceaff; }
+      .dsd-asset-badge.is-draft { color: var(--dsd-media-badge-ink); }
       .dsd-asset-badge.is-draft::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--dsd-blue-light); }
       .dsd-asset-badge.is-applied::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--dsd-green); }
       .dsd-asset-duration {
@@ -2028,8 +2153,8 @@ window.__ModuleLoader__.load({
         display: inline-flex;
         align-items: center;
         border-radius: 4px;
-        background: rgba(4, 7, 11, 0.65);
-        color: #eaf0f7;
+        background: var(--dsd-media-chip-bg);
+        color: var(--dsd-media-ink-muted);
         font-family: var(--dsh-font-family-code, "SF Mono", ui-monospace, monospace);
         font-size: 8.5px;
         letter-spacing: 0.01em;
@@ -2039,7 +2164,7 @@ window.__ModuleLoader__.load({
       .dsd-asset-name { display: block; color: var(--dsd-text); font-size: 11.5px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .dsd-asset-kind { display: flex; align-items: center; justify-content: space-between; gap: 4px; color: var(--dsd-text-3); font-size: 10px; margin-top: 3px; }
       .dsd-asset-kind span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .dsd-mini-wave { width: 100%; height: 100%; display: block; background: linear-gradient(180deg, rgba(34, 197, 94, 0.08), rgba(86, 134, 254, 0.04)); }
+      .dsd-mini-wave { width: 100%; height: 100%; display: block; background: linear-gradient(180deg, rgba(var(--dsd-green-rgb), 0.08), rgba(var(--dsd-blue-rgb), 0.04)); }
       .dsd-audio-thumb { display: flex; align-items: center; padding: 0 7px; }
       .dsd-audio-thumb .dsd-mini-wave { border-radius: 4px; }
       .dsd-asset-foot {
@@ -2070,12 +2195,12 @@ window.__ModuleLoader__.load({
         inset: auto 12px 12px;
         z-index: 4;
         border-radius: 9px;
-        background: rgba(35, 35, 36, 0.95);
-        border: 0.5px solid rgba(122, 170, 255, 0.26);
-        color: #c4d9fb;
+        background: var(--dsd-importbusy-bg);
+        border: 0.5px solid rgba(var(--dsd-blue-light-rgb), 0.26);
+        color: var(--dsd-importbusy-ink);
         padding: 9px 11px;
         font-size: 10.5px;
-        box-shadow: 0 9px 24px rgba(0, 0, 0, 0.3);
+        box-shadow: 0 9px 24px var(--dsd-shadow-1);
         display: flex;
         align-items: center;
         gap: 7px;
@@ -2087,9 +2212,9 @@ window.__ModuleLoader__.load({
         display: flex;
         align-items: center;
         justify-content: center;
-        color: #d6e8ff;
-        background: rgba(11, 21, 34, 0.8);
-        border: 1px dashed rgba(122, 170, 255, 0.55);
+        color: var(--dsd-dropmask-ink);
+        background: var(--dsd-dropmask-bg);
+        border: 1px dashed rgba(var(--dsd-blue-light-rgb), 0.55);
         backdrop-filter: blur(14px);
         z-index: 7;
         font-size: 12px;
@@ -2120,10 +2245,10 @@ window.__ModuleLoader__.load({
         color: var(--dsd-text-2);
         font-family: var(--dsh-font-family-code, "SF Mono", ui-monospace, monospace);
         font-size: 9.5px;
-        background: rgba(255, 255, 255, 0.035);
+        background: rgba(var(--dsd-ink-rgb), 0.035);
         border: 0.5px solid var(--dsd-line);
       }
-      .dsd-ratio-btn:hover { background: rgba(255, 255, 255, 0.065); color: var(--dsd-text); }
+      .dsd-ratio-btn:hover { background: rgba(var(--dsd-ink-rgb), 0.065); color: var(--dsd-text); }
       .dsd-ratio-btn .dsd-icon { color: var(--dsd-text-3); }
       .dsd-ratio-popover { position: absolute; top: 32px; right: 0; width: 204px; }
       .dsd-ratio-option {
@@ -2137,10 +2262,10 @@ window.__ModuleLoader__.load({
         text-align: left;
         font-size: 11px;
       }
-      .dsd-ratio-option:hover { background: rgba(255, 255, 255, 0.06); color: var(--dsd-text); }
-      .dsd-ratio-option.is-current { color: #f2f7ff; background: rgba(86, 134, 254, 0.11); }
+      .dsd-ratio-option:hover { background: rgba(var(--dsd-ink-rgb), 0.06); color: var(--dsd-text); }
+      .dsd-ratio-option.is-current { color: var(--dsd-primary-ink-hover); background: rgba(var(--dsd-blue-rgb), 0.11); }
       .dsd-ratio-option .mono { font-family: var(--dsh-font-family-code, "SF Mono", ui-monospace, monospace); font-size: 9.5px; color: var(--dsd-text-3); }
-      .dsd-ratio-option.is-current .mono { color: #9fc8ff; }
+      .dsd-ratio-option.is-current .mono { color: var(--dsd-blue-ink); }
       .dsd-ratio-option .dsd-icon { margin-left: auto; color: var(--dsd-blue-light); }
 
       .dsd-stage {
@@ -2178,9 +2303,9 @@ window.__ModuleLoader__.load({
         height: 20px;
         padding: 0 7px;
         border-radius: 5px;
-        color: rgba(241, 247, 255, 0.82);
-        background: rgba(5, 8, 12, 0.5);
-        border: 0.5px solid rgba(255, 255, 255, 0.1);
+        color: var(--dsd-media-ink-soft);
+        background: var(--dsd-media-caption-bg);
+        border: 0.5px solid rgba(var(--dsd-ink-rgb), 0.1);
         backdrop-filter: blur(10px);
         font-size: 9px;
         letter-spacing: 0.02em;
@@ -2227,8 +2352,8 @@ window.__ModuleLoader__.load({
         padding: 32px;
         background: var(--dsd-bg);
       }
-      .dsd-audio-bigwave { width: min(560px, 82%); height: 78px; color: #76d9ae; opacity: 0.8; }
-      .dsd-audio-stage audio { width: min(460px, 80%); height: 34px; color-scheme: dark; }
+      .dsd-audio-bigwave { width: min(560px, 82%); height: 78px; color: var(--dsd-wave-audio); opacity: 0.8; }
+      .dsd-audio-stage audio { width: min(460px, 80%); height: 34px; }
 
       .dsd-transportrow {
         height: var(--dsd-previewbar-h);
@@ -2259,9 +2384,9 @@ window.__ModuleLoader__.load({
         gap: 2px;
         padding: 3px;
         border-radius: 999px;
-        background: rgba(35, 35, 36, 0.7);
-        border: 0.5px solid rgba(255, 255, 255, 0.105);
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.055);
+        background: var(--dsd-transport-bg);
+        border: 0.5px solid rgba(var(--dsd-ink-rgb), 0.105);
+        box-shadow: 0 8px 24px var(--dsd-shadow-1), inset 0 1px 0 rgba(var(--dsd-ink-rgb), 0.055);
         backdrop-filter: blur(20px) saturate(150%);
         -webkit-backdrop-filter: blur(20px) saturate(150%);
       }
@@ -2272,9 +2397,9 @@ window.__ModuleLoader__.load({
         color: var(--dsd-text-2);
         transition: background 150ms ease, color 150ms ease, transform 150ms ease;
       }
-      .dsd-transportbtn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.075); color: #fff; }
-      .dsd-transportbtn.is-play { width: 32px; height: 32px; color: #f6fbff; background: rgba(86, 134, 254, 0.95); box-shadow: 0 3px 12px rgba(86, 134, 254, 0.32); margin: 0 2px; }
-      .dsd-transportbtn.is-play:hover:not(:disabled) { background: var(--dsd-blue-light); color: #fff; }
+      .dsd-transportbtn:hover:not(:disabled) { background: rgba(var(--dsd-ink-rgb), 0.075); color: var(--dsd-hover-ink); }
+      .dsd-transportbtn.is-play { width: 32px; height: 32px; color: var(--dsd-primary-ink); background: rgba(var(--dsd-blue-rgb), 0.95); box-shadow: 0 3px 12px rgba(var(--dsd-blue-rgb), 0.32); margin: 0 2px; }
+      .dsd-transportbtn.is-play:hover:not(:disabled) { background: var(--dsd-blue-light); color: var(--dsd-primary-ink); }
       .dsd-transportbtn.is-play:active:not(:disabled) { transform: scale(0.94); }
       .dsd-transporttime {
         height: 30px;
@@ -2292,7 +2417,7 @@ window.__ModuleLoader__.load({
       .dsd-transporttime strong { color: var(--dsd-text); font-weight: 500; }
       .dsd-transportright { display: flex; align-items: center; justify-content: flex-end; gap: 4px; width: 112px; flex: none; }
       .dsd-volumebtn { width: 27px; height: 27px; border-radius: 7px; display: grid; place-items: center; color: var(--dsd-text-3); }
-      .dsd-volumebtn:hover { color: var(--dsd-text-2); background: rgba(255, 255, 255, 0.055); }
+      .dsd-volumebtn:hover { color: var(--dsd-text-2); background: rgba(var(--dsd-ink-rgb), 0.055); }
       .dsd-volume-range { width: 54px; height: 16px; accent-color: var(--dsd-blue); }
       .dsd-range {
         -webkit-appearance: none;
@@ -2302,19 +2427,19 @@ window.__ModuleLoader__.load({
         accent-color: var(--dsd-blue);
         cursor: pointer;
       }
-      .dsd-range::-webkit-slider-runnable-track { height: 3px; border-radius: 999px; background: rgba(255, 255, 255, 0.13); }
+      .dsd-range::-webkit-slider-runnable-track { height: 3px; border-radius: 999px; background: var(--dsd-range-track); }
       .dsd-range::-webkit-slider-thumb {
         -webkit-appearance: none;
         appearance: none;
         width: 11px; height: 11px;
         border-radius: 50%;
-        background: #dbe9ff;
-        border: 1px solid rgba(32, 77, 150, 0.72);
-        box-shadow: 0 1px 5px rgba(0, 0, 0, 0.3);
+        background: var(--dsd-range-thumb-bg);
+        border: 1px solid var(--dsd-range-thumb-line);
+        box-shadow: 0 1px 5px var(--dsd-shadow-1);
         margin-top: -4px;
       }
-      .dsd-range::-moz-range-track { height: 3px; border-radius: 999px; background: rgba(255, 255, 255, 0.13); }
-      .dsd-range::-moz-range-thumb { width: 11px; height: 11px; border-radius: 50%; background: #dbe9ff; border: 1px solid rgba(32, 77, 150, 0.72); }
+      .dsd-range::-moz-range-track { height: 3px; border-radius: 999px; background: var(--dsd-range-track); }
+      .dsd-range::-moz-range-thumb { width: 11px; height: 11px; border-radius: 50%; background: var(--dsd-range-thumb-bg); border: 1px solid var(--dsd-range-thumb-line); }
 
       .dsd-popover {
         position: absolute;
@@ -2322,58 +2447,23 @@ window.__ModuleLoader__.load({
         min-width: 150px;
         padding: 6px;
         border-radius: 12px;
-        background: rgba(48, 49, 54, 0.92);
-        border: 0.5px solid rgba(255, 255, 255, 0.13);
-        box-shadow: 0 20px 60px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.055);
+        background: var(--dsd-popover-bg);
+        border: 0.5px solid rgba(var(--dsd-ink-rgb), 0.13);
+        box-shadow: 0 20px 60px var(--dsd-shadow-3), inset 0 1px 0 rgba(var(--dsd-ink-rgb), 0.055);
         backdrop-filter: blur(28px) saturate(155%);
         -webkit-backdrop-filter: blur(28px) saturate(155%);
         animation: dsd-menu-in 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
       }
       .dsd-popover-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 6px 7px; color: var(--dsd-text-3); font-size: 10px; }
       .dsd-popover-title { color: var(--dsd-text-2); font-size: 10.5px; }
-      .dsd-menu-group + .dsd-menu-group { margin-top: 5px; padding-top: 5px; border-top: 0.5px solid var(--dsd-line); }
-      .dsd-menu-label { padding: 7px 8px 4px; color: var(--dsd-text-3); font-size: 10px; font-weight: 500; letter-spacing: 0.025em; }
-      .dsd-menu-row {
-        width: 100%;
-        min-height: 34px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        padding: 6px 8px;
-        border-radius: 7px;
-        text-align: left;
-        color: var(--dsd-text-2);
-        font-size: 12.5px;
-        line-height: 1.4;
-      }
-      .dsd-menu-row:hover { background: rgba(255, 255, 255, 0.06); color: var(--dsd-text); }
-      .dsd-menu-row.is-current { color: #f2f7ff; background: rgba(86, 134, 254, 0.11); }
-      .dsd-menu-row .dsd-menu-check { margin-left: auto; color: var(--dsd-blue-light); flex: none; }
-      .dsd-menu-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .dsd-effort-row { min-height: 32px; }
     `;
 
     const CSS_CHAT = `
-      .dsd-models-popover { top: 40px; left: 0; right: 0; max-height: 330px; display: flex; flex-direction: column; overflow: hidden; }
-      .dsd-models-popover .dsd-popover-header { flex: none; padding: 4px 8px 7px; font-size: 11px; }
-      .dsd-models-popover .dsd-popover-title { color: var(--dsd-text); font-size: 12px; font-weight: 500; }
-      .dsd-models-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
-      .dsd-models-back { width: 22px; height: 22px; margin-left: -3px; border-radius: 6px; display: grid; place-items: center; color: var(--dsd-text-3); flex: none; }
-      .dsd-models-back:hover { color: var(--dsd-text); background: rgba(255, 255, 255, 0.065); }
-      .dsd-models-current { color: var(--dsd-text-2); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .dsd-models-effortbtn { flex: none; max-width: 170px; min-width: 0; height: 24px; display: inline-flex; align-items: center; gap: 5px; padding: 0 7px; border-radius: 999px; color: var(--dsd-text-2); background: rgba(255, 255, 255, 0.055); border: 0.5px solid var(--dsd-line); font-size: 10.5px; line-height: 1; }
-      .dsd-models-effortbtn:hover { color: var(--dsd-text); background: rgba(255, 255, 255, 0.09); border-color: var(--dsd-line-strong); }
-      .dsd-models-effortbtn .dsd-icon { color: var(--dsd-text-3); flex: none; }
-      .dsd-models-effortval { max-width: 64px; color: #cfe2fb; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .dsd-models-list { display: flex; flex-direction: column; gap: 1px; min-width: 0; min-height: 0; overflow-y: auto; }
-      .dsd-models-empty { padding: 10px 8px; color: var(--dsd-text-3); font-size: 11px; line-height: 1.5; }
-      .dsd-models-state { padding: 10px 8px 12px; color: var(--dsd-text-2); font-size: 11px; line-height: 1.6; }
-      .dsd-models-state .dsd-softbtn { margin-top: 7px; height: 26px; font-size: 11px; }
       .dsd-missing-thumb {
         width: 100%; height: 100%;
         display: grid; place-items: center;
-        color: #4c5868;
-        background: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.02), rgba(255, 255, 255, 0.02) 6px, transparent 6px, transparent 12px);
+        color: var(--dsd-missing-ink);
+        background: repeating-linear-gradient(135deg, rgba(var(--dsd-ink-rgb), 0.02), rgba(var(--dsd-ink-rgb), 0.02) 6px, transparent 6px, transparent 12px);
       }
       .dsd-import-notice {
         flex: none;
@@ -2384,15 +2474,15 @@ window.__ModuleLoader__.load({
         gap: 6px;
         padding: 5px 7px;
         border-radius: 7px;
-        color: #e5c3c7;
-        background: rgba(255, 110, 125, 0.075);
-        border: 0.5px solid rgba(255, 128, 139, 0.16);
+        color: var(--dsd-danger-ink-soft);
+        background: rgba(var(--dsd-red-rgb), 0.075);
+        border: 0.5px solid rgba(var(--dsd-red-rgb), 0.16);
         font-size: 9px;
         line-height: 1.35;
       }
       .dsd-import-notice > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .dsd-import-notice > button { width: 18px; height: 18px; display: grid; place-items: center; color: #c58d92; border-radius: 4px; flex: none; }
-      .dsd-import-notice > button:hover { color: #fff; background: rgba(255, 255, 255, 0.07); }
+      .dsd-import-notice > button { width: 18px; height: 18px; display: grid; place-items: center; color: var(--dsd-danger-icon); border-radius: 4px; flex: none; }
+      .dsd-import-notice > button:hover { color: var(--dsd-danger-ink); background: rgba(var(--dsd-ink-rgb), 0.07); }
       .dsd-import-notice .dsd-icon { color: var(--dsd-red); flex: none; }
     `;
 
@@ -2416,9 +2506,9 @@ window.__ModuleLoader__.load({
         height: 22px;
         padding: 0 7px;
         border-radius: 999px;
-        color: #cfe2fb;
-        background: rgba(86, 134, 254, 0.12);
-        border: 0.5px solid rgba(92, 155, 255, 0.3);
+        color: var(--dsd-blue-ink-soft);
+        background: rgba(var(--dsd-blue-rgb), 0.12);
+        border: 0.5px solid rgba(var(--dsd-blue-light-rgb), 0.3);
         font-size: 9px;
         white-space: nowrap;
       }
@@ -2443,9 +2533,9 @@ window.__ModuleLoader__.load({
         line-height: 1.2;
         padding-left: 2px;
       }
-      .dsd-tllabel .dsd-icon { color: #748092; }
-      .dsd-tllabel.is-music { color: #8290a2; }
-      .dsd-tllabel.is-audio { color: #7f9a8d; }
+      .dsd-tllabel .dsd-icon { color: var(--dsd-lane-icon); }
+      .dsd-tllabel.is-music { color: var(--dsd-muted-ink-2); }
+      .dsd-tllabel.is-audio { color: var(--dsd-audio-ink); }
       .dsd-tlscroll { flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; position: relative; scrollbar-gutter: stable; }
       .dsd-tlcontent {
         min-width: 100%;
@@ -2466,8 +2556,8 @@ window.__ModuleLoader__.load({
         user-select: none;
         overflow: hidden;
       }
-      .dsd-ruler-tick { position: absolute; bottom: 0; width: 0.5px; height: 5px; background: rgba(255, 255, 255, 0.13); transform: translateX(-0.25px); pointer-events: none; }
-      .dsd-ruler-tick.is-major { height: 8px; background: rgba(255, 255, 255, 0.22); }
+      .dsd-ruler-tick { position: absolute; bottom: 0; width: 0.5px; height: 5px; background: rgba(var(--dsd-ink-rgb), 0.13); transform: translateX(-0.25px); pointer-events: none; }
+      .dsd-ruler-tick.is-major { height: 8px; background: rgba(var(--dsd-ink-rgb), 0.22); }
       .dsd-ruler-label { position: absolute; bottom: 9px; transform: translateX(-1px); color: var(--dsd-text-3); font-size: 9px; pointer-events: none; white-space: nowrap; }
       .dsd-lane {
         position: relative;
@@ -2481,7 +2571,7 @@ window.__ModuleLoader__.load({
       .dsd-lane-video { background: var(--dsd-panel-2); }
       .dsd-lane-audio { background: var(--dsd-panel-2); }
       .dsd-lane-music { background: var(--dsd-panel-2); }
-      .dsd-lane.dsd-dropover { box-shadow: inset 0 0 0 1px rgba(122, 170, 255, 0.6); background-color: rgba(86, 134, 254, 0.08); }
+      .dsd-lane.dsd-dropover { box-shadow: inset 0 0 0 1px rgba(var(--dsd-blue-light-rgb), 0.6); background-color: rgba(var(--dsd-blue-rgb), 0.08); }
       .dsd-lane-hint {
         position: absolute;
         left: 14px;
@@ -2501,19 +2591,19 @@ window.__ModuleLoader__.load({
         gap: 4px;
         padding: 0 6px;
         border-radius: 4px;
-        color: #7b9ac8;
-        background: rgba(86, 134, 254, 0.08);
+        color: var(--dsd-blue-soft-ink);
+        background: rgba(var(--dsd-blue-rgb), 0.08);
         font-size: 8.5px;
       }
-      .dsd-lane-add:hover { color: #bcd8ff; background: rgba(86, 134, 254, 0.16); }
+      .dsd-lane-add:hover { color: var(--dsd-blue-soft-ink-hover); background: rgba(var(--dsd-blue-rgb), 0.16); }
       .dsd-clip {
         position: absolute;
         top: 3px;
         bottom: 3px;
         border-radius: 6px;
         overflow: hidden;
-        border: 0.5px solid rgba(255, 255, 255, 0.09);
-        background: #20252d;
+        border: 0.5px solid rgba(var(--dsd-ink-rgb), 0.09);
+        background: var(--dsd-clip-bg);
         cursor: grab;
         touch-action: none;
         user-select: none;
@@ -2522,17 +2612,17 @@ window.__ModuleLoader__.load({
         display: flex;
         align-items: flex-end;
       }
-      .dsd-clip:hover { border-color: rgba(255, 255, 255, 0.2); filter: brightness(1.04); }
+      .dsd-clip:hover { border-color: rgba(var(--dsd-ink-rgb), 0.2); filter: brightness(1.04); }
       .dsd-clip.is-selected {
-        border-color: rgba(104, 166, 255, 0.92);
-        box-shadow: 0 0 0 1px rgba(86, 134, 254, 0.68), 0 5px 18px rgba(0, 0, 0, 0.32);
+        border-color: var(--dsd-clip-selected-line);
+        box-shadow: 0 0 0 1px rgba(var(--dsd-blue-rgb), 0.68), 0 5px 18px var(--dsd-shadow-2);
         z-index: 4;
       }
-      .dsd-clip.is-dragging { z-index: 9; cursor: grabbing; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(86, 134, 254, 0.5); }
-      .dsd-clip-video { background: #1c222a; }
-      .dsd-clip-thumb { position: absolute; inset: 0; background: #1a2028; }
+      .dsd-clip.is-dragging { z-index: 9; cursor: grabbing; box-shadow: 0 10px 30px var(--dsd-shadow-2), 0 0 0 1px rgba(var(--dsd-blue-rgb), 0.5); }
+      .dsd-clip-video { background: var(--dsd-clip-video-bg); }
+      .dsd-clip-thumb { position: absolute; inset: 0; background: var(--dsd-clip-thumb-bg); }
       .dsd-clip-thumb canvas, .dsd-clip-thumb img { width: 100%; height: 100%; object-fit: cover; opacity: 0.85; display: block; }
-      .dsd-clip-video::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, transparent 35%, rgba(7, 10, 14, 0.78) 100%); pointer-events: none; }
+      .dsd-clip-video::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, transparent 35%, var(--dsd-clip-video-fade) 100%); pointer-events: none; }
       .dsd-clip-label {
         position: relative;
         z-index: 1;
@@ -2542,21 +2632,25 @@ window.__ModuleLoader__.load({
         justify-content: space-between;
         gap: 5px;
         padding: 0 7px 5px;
-        color: #eef4fb;
+        color: var(--dsd-clip-ink);
         font-size: 8.5px;
         line-height: 1.2;
         pointer-events: none;
       }
-      .dsd-clip-label span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55); }
-      .dsd-clip-duration { color: rgba(235, 244, 255, 0.6); font-family: var(--dsh-font-family-code, "SF Mono", ui-monospace, monospace); font-size: 8px; flex: none; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55); }
+      .dsd-clip-label span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-shadow: 0 1px 4px var(--dsd-clip-label-shadow); }
+      .dsd-clip-duration { color: var(--dsd-clip-duration-ink); font-family: var(--dsh-font-family-code, "SF Mono", ui-monospace, monospace); font-size: 8px; flex: none; text-shadow: 0 1px 4px var(--dsd-clip-label-shadow); }
+      .dsd-clip-video .dsd-clip-label { color: var(--dsd-media-ink); }
+      .dsd-clip-video .dsd-clip-duration { color: var(--dsd-media-ink-muted); }
+      .dsd-clip-video .dsd-clip-label span:first-child,
+      .dsd-clip-video .dsd-clip-duration { text-shadow: 0 1px 4px var(--dsd-media-shadow); }
       .dsd-clip-audio, .dsd-clip-music { align-items: stretch; }
-      .dsd-clip-audio { background: rgba(31, 55, 45, 0.86); border-color: rgba(34, 197, 94, 0.13); }
-      .dsd-clip-linked { pointer-events: none; opacity: 0.84; border-style: dashed; background: rgba(28, 49, 41, 0.68); }
-      .dsd-clip-linked .dsd-clip-wave { color: rgba(128, 228, 180, 0.55); }
-      .dsd-clip-music { background: rgba(27, 40, 63, 0.88); border-color: rgba(122, 170, 255, 0.13); }
-      .dsd-clip-wave { position: absolute; inset: 2px 3px 3px; width: calc(100% - 6px); height: calc(100% - 5px); color: rgba(128, 228, 180, 0.72); opacity: 0.86; pointer-events: none; }
-      .dsd-clip-music .dsd-clip-wave { color: rgba(124, 174, 255, 0.7); }
-      .dsd-clip-audio .dsd-clip-label, .dsd-clip-music .dsd-clip-label { position: absolute; inset: auto 0 0; padding: 1px 7px 3px; background: linear-gradient(180deg, transparent, rgba(8, 12, 13, 0.65)); }
+      .dsd-clip-audio { background: var(--dsd-clip-audio-bg); border-color: rgba(var(--dsd-green-rgb), 0.13); }
+      .dsd-clip-linked { pointer-events: none; opacity: 0.84; border-style: dashed; background: var(--dsd-clip-linked-bg); }
+      .dsd-clip-linked .dsd-clip-wave { color: var(--dsd-clip-wave-audio-linked); }
+      .dsd-clip-music { background: var(--dsd-clip-music-bg); border-color: rgba(var(--dsd-blue-light-rgb), 0.13); }
+      .dsd-clip-wave { position: absolute; inset: 2px 3px 3px; width: calc(100% - 6px); height: calc(100% - 5px); color: var(--dsd-clip-wave-audio); opacity: 0.86; pointer-events: none; }
+      .dsd-clip-music .dsd-clip-wave { color: var(--dsd-clip-wave-music); }
+      .dsd-clip-audio .dsd-clip-label, .dsd-clip-music .dsd-clip-label { position: absolute; inset: auto 0 0; padding: 1px 7px 3px; background: linear-gradient(180deg, transparent, var(--dsd-clip-label-fade)); }
       .dsd-clip-audio .dsd-clip-label span:first-child, .dsd-clip-music .dsd-clip-label span:first-child { font-size: 8px; }
       .dsd-trim {
         position: absolute;
@@ -2573,29 +2667,29 @@ window.__ModuleLoader__.load({
       }
       .dsd-clip:hover .dsd-trim, .dsd-clip.is-selected .dsd-trim { opacity: 1; }
       .dsd-trim:focus-visible { opacity: 1; outline: 2px solid var(--dsd-blue-light); outline-offset: -2px; }
-      .dsd-trim::before { content: ""; width: 2px; height: 18px; border-radius: 999px; background: rgba(218, 236, 255, 0.7); box-shadow: 0 0 0 1px rgba(24, 51, 87, 0.4); }
-      .dsd-trim:hover::before { background: #fff; }
-      .dsd-trim-start { left: 0; border-radius: 6px 0 0 6px; background: linear-gradient(90deg, rgba(86, 134, 254, 0.24), transparent); }
-      .dsd-trim-end { right: 0; border-radius: 0 6px 6px 0; background: linear-gradient(270deg, rgba(86, 134, 254, 0.24), transparent); }
+      .dsd-trim::before { content: ""; width: 2px; height: 18px; border-radius: 999px; background: var(--dsd-trim-handle); box-shadow: 0 0 0 1px var(--dsd-trim-handle-ring); }
+      .dsd-trim:hover::before { background: var(--dsd-trim-handle-hover); }
+      .dsd-trim-start { left: 0; border-radius: 6px 0 0 6px; background: linear-gradient(90deg, rgba(var(--dsd-blue-rgb), 0.24), transparent); }
+      .dsd-trim-end { right: 0; border-radius: 0 6px 6px 0; background: linear-gradient(270deg, rgba(var(--dsd-blue-rgb), 0.24), transparent); }
       .dsd-marquee {
         position: fixed;
         z-index: 90;
-        border: 1px solid rgba(122, 170, 255, 0.9);
-        background: rgba(86, 134, 254, 0.13);
+        border: 1px solid rgba(var(--dsd-blue-light-rgb), 0.9);
+        background: rgba(var(--dsd-blue-rgb), 0.13);
         border-radius: 3px;
         pointer-events: none;
-        box-shadow: 0 0 0 1px rgba(86, 134, 254, 0.18), 0 0 18px rgba(86, 134, 254, 0.15);
+        box-shadow: 0 0 0 1px rgba(var(--dsd-blue-rgb), 0.18), 0 0 18px rgba(var(--dsd-blue-rgb), 0.15);
       }
       .dsd-playhead {
         position: absolute;
         top: 0;
         bottom: 0;
         width: 1px;
-        background: var(--dsd-blue-light);
+        background: var(--dsd-playhead);
         z-index: 8;
         pointer-events: none;
         transform: translateX(-0.5px);
-        box-shadow: 0 0 11px rgba(122, 170, 255, 0.38);
+        box-shadow: 0 0 11px var(--dsd-playhead-glow);
       }
       .dsd-playhead::before {
         content: "";
@@ -2605,8 +2699,8 @@ window.__ModuleLoader__.load({
         width: 9px;
         height: 9px;
         border-radius: 50%;
-        background: var(--dsd-blue-light);
-        box-shadow: 0 0 0 2px #111318, 0 2px 7px rgba(86, 134, 254, 0.5);
+        background: var(--dsd-playhead);
+        box-shadow: 0 0 0 2px var(--dsd-playhead-ring), 0 2px 7px rgba(var(--dsd-blue-rgb), 0.5);
       }
       .dsd-timeline.is-asset-preview .dsd-playhead { display: none; }
       .dsd-timeline.is-asset-preview .dsd-ruler { opacity: 0.48; }
@@ -2635,10 +2729,10 @@ window.__ModuleLoader__.load({
         min-height: 32px;
         padding: 7px 12px;
         border-radius: 9px;
-        color: #e7edf6;
-        background: rgba(48, 49, 54, 0.94);
-        border: 0.5px solid rgba(255, 255, 255, 0.14);
-        box-shadow: 0 14px 38px rgba(0, 0, 0, 0.4);
+        color: var(--dsd-toast-ink);
+        background: var(--dsd-toast-bg);
+        border: 0.5px solid rgba(var(--dsd-ink-rgb), 0.14);
+        box-shadow: 0 14px 38px var(--dsd-shadow-2);
         backdrop-filter: blur(20px);
         font-size: 10.5px;
         animation: dsd-toast-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -2667,7 +2761,7 @@ window.__ModuleLoader__.load({
         border-radius: var(--dsd-radius-xl);
         background: var(--dsd-panel-2);
         border: 1px solid var(--dsd-line);
-        box-shadow: 0 30px 100px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+        box-shadow: 0 30px 100px var(--dsd-shadow-3), inset 0 1px 0 rgba(var(--dsd-ink-rgb), 0.05);
         animation: dsd-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
         position: relative;
       }
@@ -2681,7 +2775,7 @@ window.__ModuleLoader__.load({
       .dsd-modaltitle { margin: 0; font-size: 16px; line-height: 1.2; letter-spacing: -0.02em; font-weight: 570; color: var(--dsd-text); }
       .dsd-modalsub { margin: 6px 0 0; color: var(--dsd-text-3); font-size: 10.5px; line-height: 1.6; }
       .dsd-modalclose { width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; color: var(--dsd-text-3); flex: none; }
-      .dsd-modalclose:hover { color: var(--dsd-text); background: rgba(255, 255, 255, 0.06); }
+      .dsd-modalclose:hover { color: var(--dsd-text); background: rgba(var(--dsd-ink-rgb), 0.06); }
       .dsd-modalbody { padding: 2px 20px 20px; }
       .dsd-export-summary {
         display: flex;
@@ -2690,7 +2784,7 @@ window.__ModuleLoader__.load({
         gap: 12px;
         padding: 11px 12px;
         border-radius: 12px;
-        background: rgba(255, 255, 255, 0.032);
+        background: rgba(var(--dsd-ink-rgb), 0.032);
         border: 0.5px solid var(--dsd-line);
         margin-bottom: 16px;
       }
@@ -2698,8 +2792,8 @@ window.__ModuleLoader__.load({
       .dsd-export-name { color: var(--dsd-text); font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .dsd-export-meta { color: var(--dsd-text-3); font-size: 9.5px; margin-top: 3px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
       .dsd-export-meta span { display: inline-flex; align-items: center; gap: 3px; }
-      .dsd-export-meta .dsd-icon { color: #8290a2; }
-      .dsd-export-badge { height: 22px; padding: 0 7px; border-radius: 5px; display: inline-flex; align-items: center; color: #bcd5ff; background: rgba(86, 134, 254, 0.1); border: 0.5px solid rgba(122, 170, 255, 0.14); font-family: var(--dsh-font-family-code, "SF Mono", ui-monospace, monospace); font-size: 8.5px; flex: none; }
+      .dsd-export-meta .dsd-icon { color: var(--dsd-muted-ink-2); }
+      .dsd-export-badge { height: 22px; padding: 0 7px; border-radius: 5px; display: inline-flex; align-items: center; color: var(--dsd-badge-ink); background: rgba(var(--dsd-blue-rgb), 0.1); border: 0.5px solid rgba(var(--dsd-blue-light-rgb), 0.14); font-family: var(--dsh-font-family-code, "SF Mono", ui-monospace, monospace); font-size: 8.5px; flex: none; }
       .dsd-optiongroup { margin-bottom: 15px; }
       .dsd-optionlabel { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--dsd-text-2); font-size: 10.5px; margin-bottom: 6px; }
       .dsd-optionlabel span { color: var(--dsd-text-3); font-size: 9px; }
@@ -2714,21 +2808,21 @@ window.__ModuleLoader__.load({
         justify-content: center;
         gap: 5px;
         color: var(--dsd-text-2);
-        background: rgba(255, 255, 255, 0.032);
+        background: rgba(var(--dsd-ink-rgb), 0.032);
         border: 0.5px solid var(--dsd-line);
         font-size: 10.5px;
         transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
       }
-      .dsd-optbtn:hover { background: rgba(255, 255, 255, 0.055); color: var(--dsd-text); }
-      .dsd-optbtn.is-active { color: #f2f7ff; background: rgba(86, 134, 254, 0.16); border-color: rgba(122, 170, 255, 0.32); box-shadow: inset 0 0 0 0.5px rgba(122, 170, 255, 0.12); }
+      .dsd-optbtn:hover { background: rgba(var(--dsd-ink-rgb), 0.055); color: var(--dsd-text); }
+      .dsd-optbtn.is-active { color: var(--dsd-primary-ink-hover); background: rgba(var(--dsd-blue-rgb), 0.16); border-color: rgba(var(--dsd-blue-light-rgb), 0.32); box-shadow: inset 0 0 0 0.5px rgba(var(--dsd-blue-light-rgb), 0.12); }
       .dsd-toggle { display: flex; align-items: center; gap: 7px; color: var(--dsd-text-2); font-size: 10.5px; cursor: pointer; user-select: none; }
       .dsd-toggle input { position: absolute; opacity: 0; pointer-events: none; }
-      .dsd-toggle-track { width: 26px; height: 15px; border-radius: 999px; background: rgba(255, 255, 255, 0.12); position: relative; transition: background 160ms ease; }
-      .dsd-toggle-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: #d7e2f0; transition: transform 160ms ease; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); }
+      .dsd-toggle-track { width: 26px; height: 15px; border-radius: 999px; background: var(--dsd-toggle-track); position: relative; transition: background 160ms ease; }
+      .dsd-toggle-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: var(--dsd-toggle-knob); transition: transform 160ms ease; box-shadow: 0 1px 3px var(--dsd-shadow-1); }
       .dsd-toggle input:checked + .dsd-toggle-track { background: var(--dsd-blue); }
       .dsd-toggle:focus-within .dsd-toggle-track { outline: 2px solid var(--dsd-blue-light); outline-offset: 2px; }
-      .dsd-toggle input:checked + .dsd-toggle-track::after { transform: translateX(11px); background: #fff; }
-      .dsd-aspect-select { height: 32px; padding: 0 10px; border-radius: 8px; color: var(--dsd-text); background: rgba(255, 255, 255, 0.04); border: 0.5px solid var(--dsd-line); font-size: 10.5px; }
+      .dsd-toggle input:checked + .dsd-toggle-track::after { transform: translateX(11px); background: var(--dsd-toggle-knob-on); }
+      .dsd-aspect-select { height: 32px; padding: 0 10px; border-radius: 8px; color: var(--dsd-text); background: rgba(var(--dsd-ink-rgb), 0.04); border: 0.5px solid var(--dsd-line); font-size: 10.5px; }
       .dsd-export-footer {
         display: flex;
         align-items: center;
@@ -2743,15 +2837,15 @@ window.__ModuleLoader__.load({
       .dsd-export-actions .dsd-primary { min-width: 96px; height: 32px; font-size: 11px; }
       .dsd-progress { margin-top: 12px; }
       .dsd-progress-head { display: flex; align-items: center; justify-content: space-between; color: var(--dsd-text-2); font-size: 10px; margin-bottom: 6px; }
-      .dsd-progressbar { height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
-      .dsd-progressfill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #3f8af7, #77d9ff); transition: width 160ms linear; box-shadow: 0 0 12px rgba(86, 134, 254, 0.45); }
+      .dsd-progressbar { height: 4px; border-radius: 999px; background: rgba(var(--dsd-ink-rgb), 0.08); overflow: hidden; }
+      .dsd-progressfill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--dsd-progress-a), var(--dsd-progress-b)); transition: width 160ms linear; box-shadow: 0 0 12px var(--dsd-progress-glow); }
       .dsd-export-error {
         margin-top: 12px;
         padding: 9px 10px;
         border-radius: 9px;
-        background: rgba(255, 110, 125, 0.075);
-        border: 0.5px solid rgba(255, 128, 139, 0.17);
-        color: #f2c4c8;
+        background: rgba(var(--dsd-red-rgb), 0.075);
+        border: 0.5px solid rgba(var(--dsd-red-rgb), 0.17);
+        color: var(--dsd-danger-ink-soft);
         font-size: 10px;
         line-height: 1.55;
         display: flex;
@@ -2763,9 +2857,9 @@ window.__ModuleLoader__.load({
         margin-top: 12px;
         padding: 9px 10px;
         border-radius: 9px;
-        background: rgba(234, 192, 109, 0.07);
-        border: 0.5px solid rgba(234, 192, 109, 0.15);
-        color: #e8d1a2;
+        background: rgba(var(--dsd-warn-soft-rgb), 0.07);
+        border: 0.5px solid rgba(var(--dsd-warn-soft-rgb), 0.15);
+        color: var(--dsd-warn-ink);
         font-size: 10px;
         line-height: 1.55;
       }
@@ -2773,9 +2867,9 @@ window.__ModuleLoader__.load({
         margin-top: 12px;
         padding: 10px 11px;
         border-radius: 9px;
-        background: rgba(34, 197, 94, 0.07);
-        border: 0.5px solid rgba(34, 197, 94, 0.17);
-        color: #bfe8d4;
+        background: rgba(var(--dsd-green-rgb), 0.07);
+        border: 0.5px solid rgba(var(--dsd-green-rgb), 0.17);
+        color: var(--dsd-success-ink);
         font-size: 10.5px;
         display: flex;
         align-items: center;
@@ -2828,8 +2922,8 @@ window.__ModuleLoader__.load({
           bottom: 0;
           left: 0;
           width: 276px;
-          border-right: 0.5px solid rgba(255, 255, 255, 0.15);
-          box-shadow: 20px 0 60px rgba(0, 0, 0, 0.38);
+          border-right: 0.5px solid rgba(var(--dsd-ink-rgb), 0.15);
+          box-shadow: 20px 0 60px var(--dsd-shadow-2);
           animation: dsd-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
         }
         .dsd-drawer-backdrop {
@@ -2837,7 +2931,7 @@ window.__ModuleLoader__.load({
           position: absolute;
           inset: var(--dsd-topbar-h) 0 0 0;
           z-index: 40;
-          background: rgba(3, 5, 8, 0.38);
+          background: var(--dsd-drawer-scrim);
           backdrop-filter: blur(5px);
           -webkit-backdrop-filter: blur(5px);
         }
@@ -2872,8 +2966,8 @@ window.__ModuleLoader__.load({
           right: 0;
           bottom: 0;
           width: min(420px, 100%);
-          border-left: 0.5px solid rgba(255, 255, 255, 0.15);
-          box-shadow: -20px 0 60px rgba(0, 0, 0, 0.38);
+          border-left: 0.5px solid rgba(var(--dsd-ink-rgb), 0.15);
+          box-shadow: -20px 0 60px var(--dsd-shadow-2);
           animation: dsd-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
         }
         .dsd-chat-open .dsd-chat-backdrop {
@@ -2881,7 +2975,7 @@ window.__ModuleLoader__.load({
           position: absolute;
           inset: var(--dsd-topbar-h) 0 0 0;
           z-index: 45;
-          background: rgba(3, 5, 8, 0.38);
+          background: var(--dsd-drawer-scrim);
           backdrop-filter: blur(5px);
           -webkit-backdrop-filter: blur(5px);
         }
@@ -2947,10 +3041,6 @@ window.__ModuleLoader__.load({
       trash: [['path', { d: 'M4.5 7h15M9 7V4.5h6V7M7 7l.8 12h8.4L17 7' }], ['path', { d: 'M10 11v4M14 11v4' }]],
       clock: [['circle', { cx: 12, cy: 12, r: 8.5 }], ['path', { d: 'M12 7v5.2l3.3 2' }]],
       music: [['path', { d: 'M9 18V5l9-2v13' }], ['circle', { cx: 6.5, cy: 18, r: 2.5 }], ['circle', { cx: 15.5, cy: 16, r: 2.5 }]],
-      model: [['path', { d: 'M12 3.5 20 8v8l-8 4.5L4 16V8z' }], ['path', { d: 'm4 8 8 4.5L20 8M12 12.5v8' }]],
-      skill: [['path', { d: 'M7 4.5h10v15l-5-3.5-5 3.5z' }], ['path', { d: 'M9.5 8h5' }]],
-      send: [['path', { d: 'M4.5 11.5 20 4l-5.5 16-4.1-7.4z' }], ['path', { d: 'm10.4 12.6 4.4-4.4' }]],
-      square: [['rect', { x: 6.5, y: 6.5, width: 11, height: 11, rx: 1.5, fill: 'currentColor', stroke: 'none' }]],
       spinner: [['path', { d: 'M20 12a8 8 0 1 1-2.34-5.66' }]],
       alert: [['path', { d: 'M12 3.5 21 20H3z' }], ['path', { d: 'M12 9v5M12 17.2v.1' }]],
       file: [['path', { d: 'M6 3.5h8l4 4V21H6z' }], ['path', { d: 'M14 3.5v5h4M9 13h6M9 16.5h4' }]],
@@ -3380,23 +3470,6 @@ window.__ModuleLoader__.load({
           at: Number(entry.at) || 0,
         });
       }
-      const savedSkills = Array.isArray(raw.preferences?.skills)
-        ? [...new Set(raw.preferences.skills
-          .filter((name) => typeof name === 'string' && name.length > 0)
-          .map((name) => name.slice(0, 120)))].slice(0, 2)
-        : [];
-      const savedModel = raw.preferences?.model;
-      if (savedModel !== null && typeof savedModel === 'object'
-        && typeof savedModel.provider === 'string' && typeof savedModel.model === 'string') {
-        state.preferences.model = {
-          provider: savedModel.provider,
-          model: savedModel.model,
-          providerName: typeof savedModel.providerName === 'string' ? savedModel.providerName : savedModel.provider,
-          modelName: typeof savedModel.modelName === 'string' ? savedModel.modelName : savedModel.model,
-          reasoningEffort: typeof savedModel.reasoningEffort === 'string' ? savedModel.reasoningEffort : undefined,
-        };
-      }
-      state.preferences.skills = savedSkills;
       state.persistence = { started: true, status: 'saved', error: '' };
       return options.allowEmpty === true || hasContent(state) ? state : null;
     }
@@ -3539,6 +3612,26 @@ window.__ModuleLoader__.load({
       } catch {
         return null;
       }
+    }
+
+    /** Collect the media blob ids a serialized project document references. */
+    function collectDocumentBlobIds(doc, target) {
+      const assets = doc !== null && typeof doc === 'object' && Array.isArray(doc.assets) ? doc.assets : [];
+      for (const asset of assets) {
+        if (asset !== null && typeof asset === 'object' && typeof asset.blobId === 'string' && asset.blobId.length > 0) {
+          target.add(asset.blobId);
+        }
+      }
+      return target;
+    }
+
+    /** Blob ids still referenced by any retained backup snapshot of a project. */
+    function backupReferencedBlobIds(projectId) {
+      const referenced = new Set();
+      const bucket = readProjectBackups(projectId);
+      if (bucket === null) return referenced;
+      for (const snapshot of bucket.snapshots) collectDocumentBlobIds(snapshot.doc, referenced);
+      return referenced;
     }
 
     function writeProjectBackups(projectId, bucket) {
@@ -3703,15 +3796,34 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function readProjectDocument(projectId) {
+    function readProjectDocument(projectId, onCorrupt = null) {
+      let raw = null;
       try {
-        const raw = localStorage.getItem(projectDocKey(projectId));
-        if (raw === null) return null;
-        const parsed = JSON.parse(raw);
-        return restoreProject(parsed, { allowEmpty: true });
+        raw = localStorage.getItem(projectDocKey(projectId));
       } catch {
         return null;
       }
+      if (raw === null) return null;
+      let restored = null;
+      try {
+        const parsed = JSON.parse(raw);
+        restored = restoreProject(parsed, { allowEmpty: true });
+      } catch {
+        restored = null;
+      }
+      if (restored !== null) return restored;
+      // The document exists but cannot be read (invalid JSON, unknown version,
+      // malformed records). Keep its exact bytes recoverable, like the project
+      // index, so the first autosave cannot destroy the only copy (BUG-15).
+      try {
+        localStorage.setItem(`${projectDocKey(projectId)}.backup`, raw);
+      } catch {
+        // Best effort: the caller still reports the corrupt document.
+      }
+      if (typeof onCorrupt === 'function') {
+        try { onCorrupt(raw); } catch { /* Reporting is best effort. */ }
+      }
+      return null;
     }
 
     function writeProjectDocument(projectId, state) {
@@ -3835,10 +3947,6 @@ window.__ModuleLoader__.load({
             at: message.at,
           })),
         },
-        preferences: {
-          model: state.preferences.model,
-          skills: state.preferences.skills,
-        },
       };
     }
 
@@ -3866,10 +3974,7 @@ window.__ModuleLoader__.load({
         timeline: { video: [], audio: [], music: [] },
         selectedClip: null,
         selectedClips: [],
-        chat: { messages: [], busy: false },
-        models: { status: 'idle', items: [], default: null, error: '' },
-        skills: { status: 'idle', items: [], error: '' },
-        preferences: { model: null, skills: [] },
+        chat: { messages: [] },
         persistence: { started: false, status: 'blank', error: '' },
         import: { busy: false, done: 0, total: 0, error: '' },
         history: { canUndo: false, canRedo: false },
@@ -3892,125 +3997,6 @@ window.__ModuleLoader__.load({
         audio: timeline.audio.map((clip) => ({ ...clip })),
         music: timeline.music.map((clip) => ({ ...clip })),
       };
-    }
-
-    function normalizeReasoning(value) {
-      if (value === null || typeof value !== 'object' || !Array.isArray(value.efforts)) return null;
-      const efforts = [];
-      const seen = new Set();
-      for (const entry of value.efforts.slice(0, 8)) {
-        if (entry === null || typeof entry !== 'object' || typeof entry.id !== 'string') continue;
-        const id = entry.id.trim().slice(0, 80);
-        if (id.length === 0 || seen.has(id)) continue;
-        seen.add(id);
-        efforts.push({
-          id,
-          name: typeof entry.name === 'string' && entry.name.trim().length > 0
-            ? entry.name.trim().slice(0, 80)
-            : id,
-        });
-      }
-      if (efforts.length === 0) return null;
-      return {
-        efforts,
-        defaultEffort: typeof value.defaultEffort === 'string' && seen.has(value.defaultEffort)
-          ? value.defaultEffort
-          : undefined,
-      };
-    }
-
-    function normalizeReasoningEffort(reasoning, requested) {
-      if (reasoning === null || reasoning === undefined) return undefined;
-      if (typeof requested === 'string' && reasoning.efforts.some((entry) => entry.id === requested)) {
-        return requested;
-      }
-      return reasoning.defaultEffort;
-    }
-
-    function reasoningEffortLabel(reasoning, requested, t) {
-      if (reasoning === null || reasoning === undefined) return '';
-      const effort = normalizeReasoningEffort(reasoning, requested);
-      if (effort === undefined) return t('model.default');
-      const match = reasoning.efforts.find((entry) => entry.id === effort);
-      return match === undefined ? t('model.default') : match.name;
-    }
-
-    function precedenceModel(state) {
-      const items = state.models.items;
-      const preference = state.preferences.model;
-      if (preference !== null) {
-        const match = items.find((item) => item.provider === preference.provider && item.id === preference.model);
-        if (match !== undefined) {
-          const reasoning = match.reasoning ?? null;
-          return {
-            provider: match.provider,
-            model: match.id,
-            providerName: match.providerName,
-            modelName: match.name,
-            reasoning,
-            reasoningEffort: normalizeReasoningEffort(reasoning, preference.reasoningEffort),
-          };
-        }
-        return preference;
-      }
-      const fallback = state.models.default ?? items[0];
-      if (fallback === undefined) return null;
-      const reasoning = fallback.reasoning ?? null;
-      return {
-        provider: fallback.provider,
-        model: fallback.id,
-        providerName: fallback.providerName,
-        modelName: fallback.name,
-        reasoning,
-        reasoningEffort: normalizeReasoningEffort(reasoning, fallback.reasoningEffort),
-      };
-    }
-
-    function compactGenerationSpec(generation) {
-      if (generation === null || generation === undefined) return null;
-      return {
-        title: generation.spec.title,
-        palette: generation.spec.palette,
-        scenes: generation.spec.scenes.map((scene) => ({
-          type: scene.type,
-          title: scene.title,
-          subtitle: scene.subtitle,
-          duration: scene.duration,
-          intensity: scene.intensity,
-          seed: scene.seed,
-        })),
-      };
-    }
-
-    function chooseActiveModel(state) {
-      return precedenceModel(state);
-    }
-
-    async function bridgeRequest(payload, signal) {
-      const response = await fetch(API_PATH, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-dsh-design': '1',
-        },
-        credentials: 'same-origin',
-        body: JSON.stringify(payload),
-        signal,
-      });
-      let data = null;
-      try {
-        data = await response.json();
-      } catch {
-        data = null;
-      }
-      if (!response.ok) {
-        const message = typeof data?.error?.message === 'string' ? data.error.message : `Request failed (${response.status}).`;
-        const error = new Error(message);
-        error.code = data?.error?.code ?? 'request-failed';
-        throw error;
-      }
-      if (data === null || typeof data !== 'object') throw new Error('The server response was empty.');
-      return data;
     }
 
     function readImageInfo(src) {
@@ -4177,13 +4163,7 @@ window.__ModuleLoader__.load({
       let disposed = false;
       let saveTimer = 0;
       let toastTimer = 0;
-      let generationController = null;
-      let generationEpoch = 0;
       let projectEpoch = 0;
-      let modelRetryTimer = 0;
-      let modelRetryAttempt = 0;
-      let skillRetryTimer = 0;
-      let skillRetryAttempt = 0;
       let backupEnabled = readWorkbenchSettings().autoBackup !== false;
       let backupTimer = 0;
       let backupLastAt = 0;
@@ -4191,6 +4171,7 @@ window.__ModuleLoader__.load({
       let backupTooLarge = false;
       let backupFailureNotified = false;
       const ownedUrls = new Set();
+      const hydratingAssetIds = new Set();
       let inboxChannel = null;
       let inboxConsuming = false;
       let activeSessionId = null;
@@ -4203,6 +4184,7 @@ window.__ModuleLoader__.load({
       let sessionMediaAbort = null;
       let sessionMediaQueue = [];
       const sessionMediaAttempted = new Set();
+      const sessionMediaAttempts = new Map();
       const sessionsService = (() => {
         try {
           if (typeof ctx?.get === 'function') {
@@ -4223,6 +4205,23 @@ window.__ModuleLoader__.load({
         ready: false,
         fallback: false,
       };
+      // Timeline revision for the conversation bridge: bumped by every timeline
+      // commit, undo and redo so a command built on stale state is rejected
+      // instead of silently overwriting a newer edit.
+      let timelineRevision = 0;
+      let timelineInteractions = 0;
+      let bridgeTimer = 0;
+      let bridgeBusy = false;
+      let bridgeDisabled = false;
+      let bridgeFailures = 0;
+      let bridgeAbort = null;
+      let bridgeLastPublishAt = 0;
+      let bridgePublishedRevision = -1;
+      let bridgePublishedSelection = '';
+      let bridgePublishedProject = '';
+      let bridgePublishedEditing = false;
+      const bridgeAppliedCommands = new Set();
+      const bridgeAckCache = new Map();
 
       function emit() {
         for (const listener of listeners) listener();
@@ -4295,11 +4294,14 @@ window.__ModuleLoader__.load({
       }
 
       /** Compare project documents while ignoring the wall-clock `savedAt`
-       *  stamp, so the "content unchanged" checks cannot be defeated by it. */
+       *  stamp and the session-media baseline, so the "content unchanged"
+       *  checks cannot be defeated by either. The baseline is re-derived on
+       *  every restore (BUG-02), so it is not snapshot content. */
       function comparableProjectDoc(value) {
         if (value === null || typeof value !== 'object') return '';
         const copy = { ...value };
         delete copy.savedAt;
+        delete copy.autoImportSince;
         return JSON.stringify(copy);
       }
 
@@ -4426,7 +4428,11 @@ window.__ModuleLoader__.load({
         }
         const previousAssets = state.assets;
         releaseProjectRuntime();
-        restored.autoImportSince = Math.max(0, Number(restored.autoImportSince) || 0);
+        // A restore must not resurrect the conversation media it just removed:
+        // baseline the session-media cutoff at restore time so only exports made
+        // after the restore are auto-imported, regardless of the restored
+        // document's older cutoff (BUG-02).
+        restored.autoImportSince = Date.now();
         restored.projects = projectMetaPatch({
           ready: true,
           activeId: projectId,
@@ -4528,16 +4534,12 @@ window.__ModuleLoader__.load({
 
       function releaseProjectRuntime() {
         projectEpoch += 1;
-        generationEpoch += 1;
         stopSessionMedia();
-        if (generationController !== null) {
-          try { generationController.abort(); } catch { /* Already settled. */ }
-          generationController = null;
-        }
         for (const url of ownedUrls) {
           try { URL.revokeObjectURL(url); } catch { /* Already released. */ }
         }
         ownedUrls.clear();
+        hydratingAssetIds.clear();
         audioRuntime.audioBuffers.clear();
         audioRuntime.bedBuffers.clear();
         history = [];
@@ -4717,7 +4719,8 @@ window.__ModuleLoader__.load({
       function loadScopedProject(entry, nextScope) {
         if (disposed) return false;
         backupTooLarge = false;
-        const doc = readProjectDocument(entry.id);
+        let corruptDocument = false;
+        const doc = readProjectDocument(entry.id, () => { corruptDocument = true; });
         const next = doc ?? createEmptyState();
         if (doc === null) next.project.name = entry.name;
         refreshBackupMeta(entry.id);
@@ -4740,6 +4743,7 @@ window.__ModuleLoader__.load({
         scope = nextScope;
         state = next;
         emit();
+        if (corruptDocument) showToast(pickText(localeIdOf(ctx), 'toast.projectCorrupt'), 'error');
         startBackupTimer();
         hydrateMedia();
         consumeExportedAssets().catch(() => {});
@@ -4896,9 +4900,14 @@ window.__ModuleLoader__.load({
           saveTimer = 0;
         }
         if (!scope.ready || scope.activeId === null) {
-          state = { ...state, persistence: { ...state.persistence, status: 'blank' } };
+          // No project is active: the write is dropped, so this must not report
+          // success to callers (backup/import/bridge paths) (BUG-18).
+          state = {
+            ...state,
+            persistence: { ...state.persistence, status: 'error', error: 'scope-not-ready' },
+          };
           emit();
-          return true;
+          return false;
         }
         const entry = activeProjectEntry();
         if (entry === null) return false;
@@ -4950,10 +4959,6 @@ window.__ModuleLoader__.load({
         return true;
       }
 
-      function schedulePreferenceSave() {
-        if (hasContent(state)) markContentAndSave();
-      }
-
       function showToast(text, tone = 'success') {
         if (disposed) return;
         window.clearTimeout(toastTimer);
@@ -4969,89 +4974,107 @@ window.__ModuleLoader__.load({
 
       async function hydrateMedia() {
         const epoch = projectEpoch;
-        const pending = state.assets.filter((asset) => typeof asset.blobId === 'string' && asset.blobId.length > 0 && asset.objectUrl === null && asset.missing !== true);
+        // One in-flight hydration per asset: overlapping callers must not decode
+        // twice or leak a duplicate object URL (BUG-13).
+        const pending = state.assets.filter((asset) => typeof asset.blobId === 'string' && asset.blobId.length > 0 && asset.objectUrl === null && asset.missing !== true && !hydratingAssetIds.has(asset.id));
         if (pending.length === 0) return;
         let missing = 0;
         for (const asset of pending) {
           if (disposed || projectEpoch !== epoch) return;
-          const record = await mediaGet(asset.blobId);
-          if (disposed || projectEpoch !== epoch) return;
-          if (record === null || record.blob === undefined) {
-            missing += 1;
-            state = {
-              ...state,
-              assets: state.assets.map((item) => item.id === asset.id ? { ...item, missing: true } : item),
-            };
-            emit();
-            continue;
-          }
-          let objectUrl = null;
+          if (hydratingAssetIds.has(asset.id)) continue;
+          hydratingAssetIds.add(asset.id);
           try {
-            objectUrl = URL.createObjectURL(record.blob);
-            ownedUrls.add(objectUrl);
-          } catch {
-            objectUrl = null;
-          }
-          if (disposed || projectEpoch !== epoch) {
-            if (objectUrl !== null) {
-              try { URL.revokeObjectURL(objectUrl); } catch { /* Already released. */ }
-              ownedUrls.delete(objectUrl);
+            const record = await mediaGet(asset.blobId);
+            if (disposed || projectEpoch !== epoch) return;
+            if (record === null || record.blob === undefined) {
+              missing += 1;
+              state = {
+                ...state,
+                assets: state.assets.map((item) => item.id === asset.id ? { ...item, missing: true } : item),
+              };
+              emit();
+              continue;
             }
-            return;
-          }
-          let posterUrl = null;
-          if (asset.kind === 'video') posterUrl = typeof record.poster === 'string' ? record.poster : objectUrl;
-          else if (asset.kind === 'image') posterUrl = objectUrl;
-          let nextHasAudio = asset.hasAudio === true;
-          let nextPeaks = asset.peaks;
-          if (asset.kind === 'audio') {
+            let objectUrl = null;
             try {
-              const buffer = await decodeAudioBlob(record.blob);
-              if (disposed || projectEpoch !== epoch) return;
-              audioRuntime.audioBuffers.set(asset.id, buffer);
+              objectUrl = URL.createObjectURL(record.blob);
+              ownedUrls.add(objectUrl);
             } catch {
-              // The asset still appears; only playback is unavailable.
+              objectUrl = null;
             }
-          } else if (asset.kind === 'video') {
-            if (asset.hasAudio === false) {
-              nextHasAudio = false;
-              nextPeaks = [];
-            } else if (Number(asset.size) > MAX_AUDIO_PROBE_BYTES) {
-              nextHasAudio = false;
-              nextPeaks = [];
-            } else if (!audioRuntime.audioBuffers.has(asset.id)) {
+            if (disposed || projectEpoch !== epoch) {
+              if (objectUrl !== null) {
+                try { URL.revokeObjectURL(objectUrl); } catch { /* Already released. */ }
+                ownedUrls.delete(objectUrl);
+              }
+              return;
+            }
+            let posterUrl = null;
+            if (asset.kind === 'video') posterUrl = typeof record.poster === 'string' ? record.poster : objectUrl;
+            else if (asset.kind === 'image') posterUrl = objectUrl;
+            let nextHasAudio = asset.hasAudio === true;
+            let nextPeaks = asset.peaks;
+            if (asset.kind === 'audio') {
               try {
                 const buffer = await decodeAudioBlob(record.blob);
                 if (disposed || projectEpoch !== epoch) return;
-                if (buffer.duration > 0.02) {
-                  nextHasAudio = true;
-                  nextPeaks = waveformPeaks(buffer, WAVEFORM_BUCKETS);
-                  audioRuntime.audioBuffers.set(asset.id, buffer);
-                } else {
+                audioRuntime.audioBuffers.set(asset.id, buffer);
+              } catch {
+                // The asset still appears; only playback is unavailable.
+              }
+            } else if (asset.kind === 'video') {
+              if (asset.hasAudio === false) {
+                nextHasAudio = false;
+                nextPeaks = [];
+              } else if (Number(asset.size) > MAX_AUDIO_PROBE_BYTES) {
+                nextHasAudio = false;
+                nextPeaks = [];
+              } else if (!audioRuntime.audioBuffers.has(asset.id)) {
+                try {
+                  const buffer = await decodeAudioBlob(record.blob);
+                  if (disposed || projectEpoch !== epoch) return;
+                  if (buffer.duration > 0.02) {
+                    nextHasAudio = true;
+                    nextPeaks = waveformPeaks(buffer, WAVEFORM_BUCKETS);
+                    audioRuntime.audioBuffers.set(asset.id, buffer);
+                  } else {
+                    nextHasAudio = false;
+                    nextPeaks = [];
+                  }
+                } catch {
                   nextHasAudio = false;
                   nextPeaks = [];
                 }
-              } catch {
-                nextHasAudio = false;
-                nextPeaks = [];
               }
             }
-          }
-          if (disposed || projectEpoch !== epoch) return;
-          state = {
-            ...state,
-            assets: state.assets.map((item) => item.id === asset.id
-              ? {
-                ...item,
-                objectUrl,
-                posterUrl,
-                hasAudio: nextHasAudio,
-                peaks: nextPeaks,
-                missing: objectUrl === null,
+            if (disposed || projectEpoch !== epoch) return;
+            const current = state.assets.find((item) => item.id === asset.id);
+            if (current === undefined || current.objectUrl !== null) {
+              // The asset was removed or hydrated by another path while this
+              // decode was running: release the URL that lost the race.
+              if (objectUrl !== null) {
+                try { URL.revokeObjectURL(objectUrl); } catch { /* Already released. */ }
+                ownedUrls.delete(objectUrl);
               }
-              : item),
-          };
-          emit();
+              continue;
+            }
+            state = {
+              ...state,
+              assets: state.assets.map((item) => item.id === asset.id
+                ? {
+                  ...item,
+                  objectUrl,
+                  posterUrl,
+                  hasAudio: nextHasAudio,
+                  peaks: nextPeaks,
+                  missing: objectUrl === null,
+                }
+                : item),
+            };
+            emit();
+          } finally {
+            hydratingAssetIds.delete(asset.id);
+          }
         }
         if (missing > 0) showToast(pickText(localeIdOf(ctx), 'toast.mediaMissing'), 'error');
       }
@@ -5389,207 +5412,6 @@ window.__ModuleLoader__.load({
         return asset;
       }
 
-      async function loadModels(force = false) {
-        if (!force && (state.models.status === 'loading' || state.models.status === 'ready')) return;
-        if (state.models.status === 'loading') return;
-        if (modelRetryTimer !== 0) {
-          window.clearTimeout(modelRetryTimer);
-          modelRetryTimer = 0;
-        }
-        state = { ...state, models: { ...state.models, status: 'loading', error: '' } };
-        emit();
-        const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = controller === null ? 0 : window.setTimeout(() => controller.abort(), 30_000);
-        try {
-          const result = await bridgeRequest({ action: 'models', force }, controller?.signal);
-          const items = Array.isArray(result.models)
-            ? result.models.filter((item) => item !== null && typeof item === 'object'
-              && typeof item.provider === 'string' && typeof item.id === 'string')
-              .map((item) => ({
-                provider: item.provider,
-                providerName: typeof item.providerName === 'string' ? item.providerName : item.provider,
-                id: item.id,
-                name: typeof item.name === 'string' ? item.name : item.id,
-                reasoning: normalizeReasoning(item.reasoning),
-              }))
-            : [];
-          if (items.length === 0) throw new Error(pickText(localeIdOf(ctx), 'chat.modelsEmpty'));
-          const defaultRaw = result.default;
-          const defaultItem = defaultRaw !== null && typeof defaultRaw === 'object'
-            ? items.find((item) => item.provider === defaultRaw.provider && item.id === defaultRaw.model)
-            : undefined;
-          const saved = state.preferences.model;
-          const savedMatch = saved === null ? undefined : items.find((item) => item.provider === saved.provider && item.id === saved.model);
-          const selected = savedMatch ?? defaultItem ?? items[0];
-          const selectedEffort = selected === undefined
-            ? undefined
-            : savedMatch === undefined && selected === defaultItem
-              ? normalizeReasoningEffort(selected.reasoning, defaultRaw.reasoningEffort)
-              : normalizeReasoningEffort(selected.reasoning, savedMatch === undefined ? undefined : saved.reasoningEffort);
-          state = {
-            ...state,
-            models: {
-              status: 'ready',
-              items,
-              default: defaultItem === undefined ? items[0] : {
-                ...defaultItem,
-                reasoningEffort: typeof defaultRaw.reasoningEffort === 'string' ? defaultRaw.reasoningEffort : undefined,
-              },
-              error: '',
-            },
-            preferences: {
-              ...state.preferences,
-              model: selected === undefined ? null : {
-                provider: selected.provider,
-                model: selected.id,
-                providerName: selected.providerName,
-                modelName: selected.name,
-                reasoningEffort: selectedEffort,
-              },
-            },
-          };
-          modelRetryAttempt = 0;
-          emit();
-        } catch (error) {
-          state = {
-            ...state,
-            models: {
-              ...state.models,
-              status: 'error',
-              error: error?.name === 'AbortError' ? pickText(localeIdOf(ctx), 'error.request') : (error?.message ?? pickText(localeIdOf(ctx), 'error.generic')),
-            },
-          };
-          emit();
-          // The Host bridge can become available a moment after the panel mounts
-          // on a restarted Harness process. Recover without forcing a page reload.
-          if (!disposed && error?.name !== 'AbortError' && modelRetryAttempt < 3) {
-            modelRetryAttempt += 1;
-            modelRetryTimer = window.setTimeout(() => {
-              modelRetryTimer = 0;
-              if (!disposed) loadModels(true);
-            }, 1200 * modelRetryAttempt);
-          }
-        } finally {
-          if (timer !== 0) window.clearTimeout(timer);
-        }
-      }
-
-      async function loadSkills(force = false) {
-        if (skillRetryTimer !== 0) {
-          window.clearTimeout(skillRetryTimer);
-          skillRetryTimer = 0;
-        }
-        if (state.skills.status === 'loading') return;
-        if (!force && state.skills.status === 'ready') return;
-        state = { ...state, skills: { ...state.skills, status: 'loading', error: '' } };
-        emit();
-        const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = controller === null ? 0 : window.setTimeout(() => controller.abort(), 30_000);
-        try {
-          const result = await bridgeRequest({ action: 'skills', force }, controller?.signal);
-          const items = Array.isArray(result.skills)
-            ? result.skills.filter((skill) => skill !== null && typeof skill === 'object' && typeof skill.name === 'string')
-              .map((skill) => ({
-                name: skill.name,
-                description: typeof skill.description === 'string' ? skill.description : '',
-                source: typeof skill.source === 'string' ? skill.source : '',
-              }))
-            : [];
-          state = { ...state, skills: { status: 'ready', items, error: '' } };
-          skillRetryAttempt = 0;
-          emit();
-        } catch (error) {
-          state = {
-            ...state,
-            skills: {
-              ...state.skills,
-              status: 'error',
-              error: error?.name === 'AbortError' ? pickText(localeIdOf(ctx), 'error.request') : (error?.message ?? pickText(localeIdOf(ctx), 'error.generic')),
-            },
-          };
-          emit();
-          if (!disposed && error?.name !== 'AbortError' && skillRetryAttempt < 3) {
-            skillRetryAttempt += 1;
-            skillRetryTimer = window.setTimeout(() => {
-              skillRetryTimer = 0;
-              if (!disposed) loadSkills(true);
-            }, 1200 * skillRetryAttempt);
-          }
-        } finally {
-          if (timer !== 0) window.clearTimeout(timer);
-        }
-      }
-
-      function selectModel(model) {
-        if (model === null || typeof model !== 'object') return;
-        const known = state.models.items.find((item) => item.provider === model.provider && item.id === model.id);
-        const reasoning = normalizeReasoning(model.reasoning ?? known?.reasoning);
-        const previous = state.preferences.model;
-        const wasSelected = previous !== null && previous.provider === model.provider && previous.model === model.id;
-        state = {
-          ...state,
-          preferences: {
-            ...state.preferences,
-            model: {
-              provider: model.provider,
-              model: model.id,
-              providerName: model.providerName,
-              modelName: model.name,
-              reasoningEffort: normalizeReasoningEffort(reasoning, wasSelected ? previous.reasoningEffort : undefined),
-            },
-          },
-        };
-        emit();
-        schedulePreferenceSave();
-      }
-
-      function selectReasoningEffort(effort) {
-        const current = precedenceModel(state);
-        if (current === null || current.reasoning === null || current.reasoning === undefined) return false;
-        const normalized = normalizeReasoningEffort(current.reasoning, typeof effort === 'string' ? effort : undefined);
-        const previous = state.preferences.model;
-        const base = previous !== null && previous.provider === current.provider && previous.model === current.model
-          ? previous
-          : {
-            provider: current.provider,
-            model: current.model,
-            providerName: current.providerName,
-            modelName: current.modelName,
-          };
-        state = {
-          ...state,
-          preferences: {
-            ...state.preferences,
-            model: { ...base, reasoningEffort: normalized },
-          },
-        };
-        emit();
-        schedulePreferenceSave();
-        return true;
-      }
-
-      function toggleSkill(name) {
-        if (typeof name !== 'string') return false;
-        const selected = state.preferences.skills;
-        if (selected.includes(name)) {
-          state = {
-            ...state,
-            preferences: { ...state.preferences, skills: selected.filter((item) => item !== name) },
-          };
-          emit();
-          schedulePreferenceSave();
-          return true;
-        }
-        if (selected.length >= 2) return false;
-        state = {
-          ...state,
-          preferences: { ...state.preferences, skills: [...selected, name] },
-        };
-        emit();
-        schedulePreferenceSave();
-        return true;
-      }
-
       function normalizeAssetRefs(refs) {
         const seen = new Set();
         const out = [];
@@ -5684,6 +5506,11 @@ window.__ModuleLoader__.load({
             },
         };
         emit();
+        // A retained backup snapshot keeps advertising this asset, so its bytes
+        // must survive the deletion too: otherwise "Restore latest backup" would
+        // bring the record back without media (BUG-05). Bytes are only deleted
+        // when no retained snapshot references them.
+        const retainedBlobIds = scope.activeId === null ? null : backupReferencedBlobIds(scope.activeId);
         for (const asset of removedAssets) {
           // Deleting an asset must release its decoded PCM as well; otherwise
           // large audio/video buffers stay in RAM until the plugin reloads.
@@ -5692,7 +5519,7 @@ window.__ModuleLoader__.load({
             try { URL.revokeObjectURL(asset.objectUrl); } catch { /* Already released. */ }
             ownedUrls.delete(asset.objectUrl);
           }
-          if (typeof asset.blobId === 'string') {
+          if (typeof asset.blobId === 'string' && (retainedBlobIds === null || !retainedBlobIds.has(asset.blobId))) {
             mediaDelete(asset.blobId).catch(() => {});
           }
         }
@@ -5953,7 +5780,7 @@ window.__ModuleLoader__.load({
             omitted += 1;
           }
         }
-        const name = state.project.name.trim() || 'DeepSeekDesign';
+        const name = state.project.name.trim() || 'DeepSeek Design';
         return {
           data: document,
           filename: `${sanitizeFilename(name)}.deepseek.json`,
@@ -6008,7 +5835,6 @@ window.__ModuleLoader__.load({
           generations: raw.generations,
           timeline: raw.timeline,
           chat: raw.chat,
-          preferences: raw.preferences,
         }, { allowEmpty: true });
         if (staged === null) throw new Error(pickText(localeId, 'project.invalid'));
         // An imported project is a new project: baseline its session-media
@@ -6076,8 +5902,6 @@ window.__ModuleLoader__.load({
           backupTooLarge = false;
           scope = { ...scope, activeId: entry.id };
           refreshBackupMeta(entry.id);
-          staged.models = state.models;
-          staged.skills = state.skills;
           staged.persistence = hasContent(staged)
             ? { started: true, status: 'saved', error: '' }
             : { started: false, status: 'blank', error: '' };
@@ -6151,7 +5975,8 @@ window.__ModuleLoader__.load({
           if (scope.activeId === entry.id) return true;
           state = { ...state, autoImportSince: Date.now() };
           if (!flushSave()) throw new Error(pickText(localeId, 'project.saveFailed'));
-          const doc = readProjectDocument(entry.id);
+          let corruptDocument = false;
+          const doc = readProjectDocument(entry.id, () => { corruptDocument = true; });
           const next = doc ?? createEmptyState();
           if (doc === null) next.project.name = entry.name;
           if (doc !== null && doc.project.name !== entry.name) {
@@ -6167,6 +5992,9 @@ window.__ModuleLoader__.load({
           }
           releaseProjectRuntime();
           scope = { ...scope, activeId: entry.id };
+          // A menu project switch must not keep the previous project's
+          // "backups are skipped" hint (BUG-09).
+          backupTooLarge = false;
           refreshBackupMeta(entry.id);
           next.projects = projectMetaPatch({
             ready: true,
@@ -6177,6 +6005,7 @@ window.__ModuleLoader__.load({
           });
           state = next;
           emit();
+          if (corruptDocument) showToast(pickText(localeId, 'toast.projectCorrupt'), 'error');
           startBackupTimer();
           hydrateMedia();
           consumeExportedAssets().catch(() => {});
@@ -6208,13 +6037,34 @@ window.__ModuleLoader__.load({
           // would never be deleted (SF-2).
           const doc = active ? serializeProject(state) : readProjectDocument(entry.id);
           const previousProjects = projectIndex.projects;
-          const previousActive = projectIndex.activeByScope[scope.key];
+          const previousActiveByScope = projectIndex.activeByScope;
           projectIndex.projects = projectIndex.projects.filter((item) => item.id !== entry.id);
+          projectIndex.activeByScope = { ...projectIndex.activeByScope };
           if (projectIndex.activeByScope[scope.key] === entry.id) delete projectIndex.activeByScope[scope.key];
           if (!persistProjectIndex(projectIndex)) {
             projectIndex.projects = previousProjects;
-            if (previousActive !== undefined) projectIndex.activeByScope[scope.key] = previousActive;
+            projectIndex.activeByScope = previousActiveByScope;
             throw new Error(pickText(localeId, 'project.saveFailed'));
+          }
+          // Resolve the replacement project before deleting the current
+          // document and backups: if the index write for the replacement fails,
+          // the deleted project must stay fully intact instead of leaving the
+          // active id pointing at a removed project (BUG-17).
+          let nextEntry = null;
+          if (active) {
+            nextEntry = chooseProjectForScope(scope.key);
+            if (nextEntry === null) {
+              projectIndex.projects = previousProjects;
+              projectIndex.activeByScope = previousActiveByScope;
+              persistProjectIndex(projectIndex);
+              state = {
+                ...state,
+                projects: projectMetaPatch({ ready: true, activeId: scope.activeId, error: pickText(localeId, 'project.saveFailed') }),
+                persistence: { ...state.persistence, status: 'error', error: 'project-index' },
+              };
+              emit();
+              throw new Error(pickText(localeId, 'project.saveFailed'));
+            }
           }
           removeProjectDocument(entry.id);
           removeProjectBackups(entry.id);
@@ -6223,8 +6073,6 @@ window.__ModuleLoader__.load({
             emit();
           }
           if (active) {
-            const nextEntry = chooseProjectForScope(scope.key);
-            if (nextEntry === null) throw new Error(pickText(localeId, 'project.saveFailed'));
             const nextDoc = readProjectDocument(nextEntry.id);
             const next = nextDoc ?? createEmptyState();
             if (nextDoc === null) next.project.name = nextEntry.name;
@@ -6288,6 +6136,7 @@ window.__ModuleLoader__.load({
           selectedClips: survivingSelections,
           ...syncHistoryFlags(),
         });
+        timelineRevision += 1;
         if (save) markContentAndSave();
       }
 
@@ -6343,6 +6192,7 @@ window.__ModuleLoader__.load({
       }
 
       function addBedAt(atStart, localeId = 'zh') {
+        if (trackClips(state.timeline, 'music').length >= MAX_CLIPS_PER_TRACK) return false;
         const duration = 12;
         const start = findFreeStart(state.timeline.music, Math.max(0, Number(atStart) || 0), duration);
         const clip = {
@@ -6367,6 +6217,7 @@ window.__ModuleLoader__.load({
       function addAudioToTrack(assetId, track, atStart, localeId = 'zh') {
         const asset = state.assets.find((item) => item.id === assetId && item.kind === 'audio');
         if (asset === undefined || (track !== 'audio' && track !== 'music')) return false;
+        if (trackClips(state.timeline, track).length >= MAX_CLIPS_PER_TRACK) return false;
         const duration = Math.max(MIN_CLIP_SECONDS, Number(asset.duration) || 0);
         const desired = timelineIsEmpty(state.timeline) ? 0 : Math.max(0, Number(atStart) || 0);
         const start = findFreeStart(state.timeline[track], desired, duration);
@@ -6394,6 +6245,7 @@ window.__ModuleLoader__.load({
         if (asset === undefined) return false;
         const rawDuration = Number(asset.duration);
         if (!Number.isFinite(rawDuration) || rawDuration <= 0) return false;
+        if (trackClips(state.timeline, 'video').length >= MAX_CLIPS_PER_TRACK) return false;
         const duration = Math.max(MIN_CLIP_SECONDS, rawDuration);
         const derivedAspect = state.project.aspectInitialized !== true && state.timeline.video.length === 0
           ? closestAspectFor(asset.width, asset.height)
@@ -6468,6 +6320,7 @@ window.__ModuleLoader__.load({
         const sourceIn = Math.max(0, Number(next.sourceIn) || 0);
         const duration = Math.max(MIN_CLIP_SECONDS, Number(next.duration) || 0);
         if (duration < MIN_CLIP_SECONDS) return false;
+        if (start + duration > MAX_TIMELINE_SECONDS + 0.002) return false;
         if (sourceIn + duration > (Number(clip.sourceDuration) || duration) + 0.012) return false;
         if (clips.some((other) => other.id !== clipId && overlaps(start, duration, other))) return false;
         if (clip.start === start && clip.duration === duration && clip.sourceIn === sourceIn) return false;
@@ -6527,6 +6380,156 @@ window.__ModuleLoader__.load({
         return true;
       }
 
+      function bridgeClipName(clip) {
+        const name = typeof clip.name === 'string' ? clip.name.trim() : '';
+        return name.length > 0 ? name.slice(0, 80) : 'clip ' + String(clip.id).slice(-6);
+      }
+
+      function bridgeSeconds(value) {
+        return String(Math.round((Number(value) || 0) * 100) / 100) + 's';
+      }
+
+      /**
+       * Apply a batch of conversation-driven timeline operations as ONE undo step.
+       * Every operation runs against a working copy through the same pure helpers
+       * the UI uses, so all existing invariants (minimum clip length, source
+       * bounds, no overlap, 7-day timeline, per-track cap) keep holding. Any
+       * failure aborts the whole batch and leaves the timeline untouched.
+       */
+      function applyTimelineOperations(operations) {
+        if (!Array.isArray(operations) || operations.length === 0) return { ok: false, error: 'No timeline operations were provided.' };
+        if (operations.length > TIMELINE_BRIDGE_MAX_OPERATIONS) return { ok: false, error: 'At most ' + TIMELINE_BRIDGE_MAX_OPERATIONS + ' operations are allowed per edit.' };
+        if (disposed) return { ok: false, error: 'The workbench is shutting down.' };
+        if (!scope.ready || scope.activeId === null) return { ok: false, error: 'The project is not loaded yet. Retry in a moment.' };
+        const next = cloneTimeline(state.timeline);
+        const receipts = [];
+        let selectionRefs = null;
+        const fail = (message) => ({ ok: false, error: message });
+        const sortTrack = (track) => {
+          next[track] = [...next[track]].sort((a, b) => a.start - b.start);
+        };
+        const findCurrent = (clipId) => {
+          for (const track of TIMELINE_BRIDGE_TRACK_IDS) {
+            const index = next[track].findIndex((clip) => clip.id === clipId);
+            if (index !== -1) return { track, index };
+          }
+          return null;
+        };
+        for (const operation of operations) {
+          if (operation === null || typeof operation !== 'object') return fail('Every operation must be an object.');
+          const kind = operation.kind;
+          if (kind === 'select') {
+            const ids = Array.isArray(operation.clipIds) ? operation.clipIds : [];
+            const refs = [];
+            for (const track of TIMELINE_BRIDGE_TRACK_IDS) {
+              for (const clip of next[track]) if (ids.indexOf(clip.id) !== -1) refs.push({ track, id: clip.id });
+            }
+            if (ids.length > 0 && refs.length === 0) return fail('None of the selected clip ids are on the timeline.');
+            selectionRefs = refs;
+            receipts.push({ kind, clipIds: ids.slice(), text: refs.length === 0 ? 'Cleared the timeline selection.' : 'Selected ' + refs.length + ' clip(s).' });
+            continue;
+          }
+          if (kind === 'delete') {
+            const ids = Array.isArray(operation.clipIds) ? operation.clipIds : [];
+            if (ids.length === 0) return fail('delete requires at least one clip id.');
+            let removed = 0;
+            for (const track of TIMELINE_BRIDGE_TRACK_IDS) {
+              next[track] = next[track].filter((clip) => {
+                if (ids.indexOf(clip.id) === -1) return true;
+                removed += 1;
+                return false;
+              });
+            }
+            if (removed === 0) return fail('None of the deleted clip ids are on the timeline.');
+            receipts.push({ kind, clipIds: ids.slice(), text: 'Deleted ' + removed + ' clip(s).' });
+            continue;
+          }
+          if (typeof operation.clipId !== 'string' || operation.clipId.length === 0) return fail('Every operation needs a clipId.');
+          const current = findCurrent(operation.clipId);
+          if (current === null) return fail('Clip "' + operation.clipId + '" is not on the timeline.');
+          const clip = next[current.track][current.index];
+          if (kind === 'move') {
+            const targetTrack = typeof operation.track === 'string' ? operation.track : current.track;
+            if (TIMELINE_BRIDGE_TRACK_IDS.indexOf(targetTrack) === -1) return fail('Unknown target track "' + targetTrack + '".');
+            const desiredStart = Math.max(0, Number(operation.start) || 0);
+            if (targetTrack !== current.track) {
+              next[current.track] = next[current.track].filter((item) => item.id !== clip.id);
+              next[targetTrack] = [...next[targetTrack], { ...clip, track: targetTrack }];
+              sortTrack(targetTrack);
+              const freeStart = findFreeStart(next[targetTrack], desiredStart, clip.duration, clip.id);
+              next[targetTrack] = next[targetTrack].map((item) => item.id === clip.id ? { ...item, start: roundSeconds(freeStart) } : item);
+              sortTrack(targetTrack);
+              receipts.push({ kind, clipId: clip.id, track: targetTrack, start: roundSeconds(freeStart), text: 'Moved "' + bridgeClipName(clip) + '" to the ' + targetTrack + ' track at ' + bridgeSeconds(freeStart) + '.' });
+              continue;
+            }
+            const before = next[current.track].map((item) => item.id + ':' + item.start).join('|');
+            const placed = placeMovedClip(next[current.track], clip.id, desiredStart, desiredStart);
+            const after = placed.map((item) => item.id + ':' + item.start).join('|');
+            if (after === before) return fail('"' + bridgeClipName(clip) + '" is already at ' + bridgeSeconds(desiredStart) + '.');
+            next[current.track] = placed;
+            const placedClip = placed.find((item) => item.id === clip.id) ?? clip;
+            receipts.push({ kind, clipId: clip.id, start: placedClip.start, text: 'Moved "' + bridgeClipName(clip) + '" to ' + bridgeSeconds(placedClip.start) + '.' });
+            continue;
+          }
+          if (kind === 'trim') {
+            const edge = operation.edge;
+            if (edge !== 'start' && edge !== 'end') return fail('trim requires edge "start" or "end".');
+            const others = next[current.track].filter((item) => item.id !== clip.id);
+            const neighbors = {
+              previousEnd: others.filter((item) => item.start < clip.start).reduce((max, item) => Math.max(max, clipEnd(item)), 0),
+              nextStart: others.filter((item) => item.start >= clip.start).reduce((min, item) => Math.min(min, item.start), Number.POSITIVE_INFINITY),
+            };
+            const trimmed = clampTrim(clip, edge, Number(operation.time), neighbors);
+            if (trimmed === null) return fail('"' + bridgeClipName(clip) + '" cannot be trimmed there.');
+            if (trimmed.start === clip.start && trimmed.duration === clip.duration && trimmed.sourceIn === clip.sourceIn) {
+              return fail('Trimming "' + bridgeClipName(clip) + '" to ' + bridgeSeconds(operation.time) + ' would not change the clip.');
+            }
+            next[current.track] = next[current.track].map((item) => item.id === clip.id ? { ...item, ...trimmed } : item);
+            sortTrack(current.track);
+            const edgeTime = edge === 'start' ? trimmed.start : trimmed.start + trimmed.duration;
+            receipts.push({ kind, clipId: clip.id, edge, time: roundSeconds(edgeTime), text: 'Trimmed the ' + edge + ' of "' + bridgeClipName(clip) + '" to ' + bridgeSeconds(edgeTime) + '.' });
+            continue;
+          }
+          if (kind === 'split') {
+            const split = splitClipAt(clip, Number(operation.at));
+            if (split === null) return fail('"' + bridgeClipName(clip) + '" cannot be split at ' + bridgeSeconds(operation.at) + ' (each part needs at least 0.5s).');
+            next[current.track] = [...next[current.track].filter((item) => item.id !== clip.id), split.left, split.right];
+            sortTrack(current.track);
+            receipts.push({ kind, clipId: clip.id, at: roundSeconds(operation.at), text: 'Split "' + bridgeClipName(clip) + '" at ' + bridgeSeconds(operation.at) + '.' });
+            continue;
+          }
+          if (kind === 'duplicate') {
+            const desiredStart = operation.start === undefined || operation.start === null
+              ? clip.start + clip.duration
+              : Math.max(0, Number(operation.start) || 0);
+            const freeStart = findFreeStart(next[current.track], desiredStart, clip.duration);
+            const copy = { ...clip, id: uid('clip'), start: roundSeconds(freeStart) };
+            next[current.track] = [...next[current.track], copy];
+            sortTrack(current.track);
+            receipts.push({ kind, clipId: clip.id, newClipId: copy.id, start: copy.start, text: 'Duplicated "' + bridgeClipName(clip) + '" at ' + bridgeSeconds(copy.start) + '.' });
+            continue;
+          }
+          return fail('Unsupported timeline operation kind.');
+        }
+        for (const track of TIMELINE_BRIDGE_TRACK_IDS) {
+          if (next[track].length > MAX_CLIPS_PER_TRACK) return fail('The ' + track + ' track would exceed ' + MAX_CLIPS_PER_TRACK + ' clips.');
+          for (const clip of next[track]) {
+            if (clip.start + clip.duration > MAX_TIMELINE_SECONDS + 0.002) return fail('The edit would move a clip past the 7-day timeline limit.');
+          }
+        }
+        pushTimelineHistory();
+        commitTimeline(next, selectionRefs === null ? {} : {
+          selectedClip: selectionRefs.length === 1 ? selectionRefs[0] : null,
+          selectedClips: selectionRefs,
+        });
+        return {
+          ok: true,
+          message: receipts.map((receipt) => receipt.text).join(' ') + ' Timeline revision ' + timelineRevision + '.',
+          receipts,
+          revision: timelineRevision,
+        };
+      }
+
       function undo() {
         if (history.length === 0) return false;
         future.push(cloneTimeline(state.timeline));
@@ -6539,6 +6542,7 @@ window.__ModuleLoader__.load({
           selectedClips: [],
           ...syncHistoryFlags(),
         });
+        timelineRevision += 1;
         markContentAndSave();
         return true;
       }
@@ -6555,181 +6559,7 @@ window.__ModuleLoader__.load({
           selectedClips: [],
           ...syncHistoryFlags(),
         });
-        markContentAndSave();
-        return true;
-      }
-
-      async function sendPrompt(text, localeId) {
-        const prompt = String(text ?? '').trim().slice(0, 4_000);
-        if (prompt.length === 0 || state.chat.busy) return;
-        const requestEpoch = ++generationEpoch;
-        const userMessage = {
-          id: uid('msg'),
-          role: 'user',
-          text: prompt,
-          notes: [],
-          generationId: null,
-          source: null,
-          localPrompt: '',
-          at: Date.now(),
-        };
-        const previousMessages = state.chat.messages.slice(-8);
-        state = {
-          ...state,
-          chat: { messages: [...state.chat.messages, userMessage], busy: true },
-        };
-        emit();
-        markContentAndSave();
-        const activeModel = chooseActiveModel(state);
-        if (activeModel === null) {
-          const errorMessage = {
-            id: uid('msg'),
-            role: 'error',
-            text: pickText(localeId, 'chat.noModel'),
-            notes: [],
-            generationId: null,
-            source: null,
-            localPrompt: prompt,
-            at: Date.now(),
-          };
-          state = { ...state, chat: { messages: [...state.chat.messages, errorMessage], busy: false } };
-          emit();
-          markContentAndSave();
-          return;
-        }
-        const latestGeneration = [...state.generations]
-          .reverse()
-          .find((generation) => generation.spec !== null);
-        const selected = state.selectedAsset;
-        const referenceAsset = selected?.type === 'asset'
-          ? state.assets.find((asset) => asset.id === selected.id && (asset.kind === 'image' || asset.kind === 'video'))
-          : undefined;
-        const references = referenceAsset === undefined
-          ? []
-          : [`${referenceAsset.name} [${referenceAsset.palette.join(', ')}]`];
-        const historyPayload = previousMessages
-          .filter((message) => message.role === 'user' || message.role === 'assistant')
-          .slice(-6)
-          .map((message) => ({ role: message.role, text: message.text.slice(0, 500) }));
-        const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        generationController = controller;
-        const timeout = controller === null ? 0 : window.setTimeout(() => controller.abort(), 125_000);
-        try {
-          const result = await bridgeRequest({
-            action: 'generate',
-            prompt,
-            model: {
-              provider: activeModel.provider,
-              model: activeModel.model,
-              reasoningEffort: activeModel.reasoningEffort,
-            },
-            skills: state.preferences.skills,
-            history: historyPayload,
-            currentSpec: compactGenerationSpec(latestGeneration ?? null),
-            references,
-            project: {
-              aspect: state.project.aspect,
-              duration: timelineDuration(state.timeline),
-            },
-            locale: localeId,
-          }, controller?.signal);
-          const spec = normalizeSpec(result.spec, result.spec?.title);
-          if (requestEpoch !== generationEpoch || disposed) return;
-          if (spec === null) throw new Error(pickText(localeId, 'error.parse'));
-          const generation = {
-            id: uid('generation'),
-            title: spec.title,
-            spec,
-            source: 'deepseek',
-            status: 'draft',
-            createdAt: Date.now(),
-          };
-          const assistantMessage = {
-            id: uid('msg'),
-            role: 'assistant',
-            text: typeof result.reply === 'string' && result.reply.trim().length > 0 ? result.reply.trim() : pickText(localeId, 'chat.draftReady'),
-            notes: Array.isArray(result.notes) ? result.notes.filter((note) => typeof note === 'string').slice(0, 4) : [],
-            generationId: generation.id,
-            source: 'deepseek',
-            localPrompt: '',
-            at: Date.now(),
-          };
-          state = {
-            ...state,
-            generations: [...state.generations, generation],
-            selectedAsset: { type: 'generation', id: generation.id },
-            chat: { messages: [...state.chat.messages, assistantMessage], busy: false },
-          };
-          emit();
-          markContentAndSave();
-        } catch (error) {
-          if (requestEpoch !== generationEpoch || disposed) return;
-          const aborted = controller?.signal.aborted === true;
-          const messageText = aborted
-            ? pickText(localeId, 'chat.stopped')
-            : (error?.message || pickText(localeId, 'error.request'));
-          const errorMessage = {
-            id: uid('msg'),
-            role: 'error',
-            text: messageText,
-            notes: [],
-            generationId: null,
-            source: null,
-            localPrompt: aborted ? '' : prompt,
-            at: Date.now(),
-          };
-          state = { ...state, chat: { messages: [...state.chat.messages, errorMessage], busy: false } };
-          emit();
-          markContentAndSave();
-        } finally {
-          if (timeout !== 0) window.clearTimeout(timeout);
-          if (generationController === controller) generationController = null;
-        }
-      }
-
-      function stopGeneration() {
-        if (generationController !== null) {
-          try {
-            generationController.abort();
-          } catch {
-            // Already aborted.
-          }
-        }
-      }
-
-      function useLocalSketchForMessage(messageId, localeId) {
-        const message = state.chat.messages.find((item) => item.id === messageId);
-        if (message === undefined || typeof message.localPrompt !== 'string' || message.localPrompt.length === 0) return false;
-        const spec = localSketch(message.localPrompt, localeId);
-        const text = localGenerationText(localeId);
-        const generation = {
-          id: uid('generation'),
-          title: spec.title,
-          spec,
-          source: 'local',
-          status: 'draft',
-          createdAt: Date.now(),
-        };
-        const assistantMessage = {
-          id: uid('msg'),
-          role: 'assistant',
-          text: text.reply,
-          notes: text.notes,
-          generationId: generation.id,
-          source: 'local',
-          localPrompt: '',
-          at: Date.now(),
-        };
-        state = {
-          ...state,
-          generations: [...state.generations, generation],
-          selectedAsset: { type: 'generation', id: generation.id },
-          chat: {
-            messages: state.chat.messages.map((item) => item.id === messageId ? assistantMessage : item),
-            busy: false,
-          },
-        };
-        emit();
+        timelineRevision += 1;
         markContentAndSave();
         return true;
       }
@@ -6757,6 +6587,7 @@ window.__ModuleLoader__.load({
         stopSessionMedia();
         if (disposed || activeSessionId === null || !scope.ready) return;
         sessionMediaAttempted.clear();
+        sessionMediaAttempts.clear();
         syncSessionMedia();
         sessionMediaTimer = window.setInterval(() => {
           syncSessionMedia();
@@ -6767,6 +6598,7 @@ window.__ModuleLoader__.load({
         const next = typeof sessionId === 'string' && sessionId.length > 0 ? sessionId.slice(0, 200) : null;
         if (next === activeSessionId && scope.ready) {
           startSessionMedia();
+          startTimelineBridge();
           return;
         }
         activeSessionId = next;
@@ -6775,6 +6607,7 @@ window.__ModuleLoader__.load({
         // documented synthetic scope instead of another Workspace's projects.
         activeWorkspacePath = '';
         stopSessionMedia();
+        stopTimelineBridge();
         stopWorkspaceWatch();
         if (disposed) return;
         if (next === null) {
@@ -6785,6 +6618,7 @@ window.__ModuleLoader__.load({
         }
         const token = ++scopeToken;
         watchSessionScope(next, token);
+        startTimelineBridge();
       }
 
       async function syncSessionMedia() {
@@ -6834,15 +6668,24 @@ window.__ModuleLoader__.load({
           }
           while (sessionMediaQueue.length > 0 && imported < MAX_SESSION_MEDIA_PER_SYNC) {
             if (disposed || activeSessionId !== sessionId || projectEpoch !== epoch || scope.activeId !== projectId) return;
-            if (state.assets.length >= MAX_ASSETS) break;
+            if (state.assets.length >= MAX_ASSETS) {
+              // At the library cap there is nothing to drain: clear the queue
+              // instead of re-arming a 600 ms no-op loop until a reopen (BUG-03).
+              sessionMediaQueue = [];
+              break;
+            }
             const item = sessionMediaQueue.shift();
             const key = `attachment:${item.attachmentId}`;
-            sessionMediaAttempted.add(key);
             const limit = FILE_LIMITS[item.kind] ?? 0;
             if (limit <= 0 || (Number(item.bytes) || 0) > limit) {
+              // A size/kind rejection is permanent for this Session, so dedupe it.
+              sessionMediaAttempted.add(key);
+              sessionMediaAttempts.delete(key);
               failed += 1;
               continue;
             }
+            const attempts = (sessionMediaAttempts.get(key) ?? 0) + 1;
+            sessionMediaAttempts.set(key, attempts);
             try {
               const response = await fetch(String(item.url || ''), {
                 credentials: 'same-origin',
@@ -6872,8 +6715,16 @@ window.__ModuleLoader__.load({
               state = { ...state, assets: [...state.assets, nextAsset] };
               emit();
               imported += 1;
+              // Only a successful import is permanently deduped now; transient
+              // failures stay eligible until the bounded retry is exhausted.
+              sessionMediaAttempted.add(key);
+              sessionMediaAttempts.delete(key);
             } catch {
-              failed += 1;
+              if (attempts >= SESSION_MEDIA_MAX_ATTEMPTS) {
+                sessionMediaAttempted.add(key);
+                sessionMediaAttempts.delete(key);
+                failed += 1;
+              }
             }
           }
           if (imported > 0) {
@@ -6976,6 +6827,242 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function bridgeSelectionRefs() {
+        if (Array.isArray(state.selectedClips) && state.selectedClips.length > 0) return state.selectedClips.slice();
+        return state.selectedClip === null || state.selectedClip === undefined ? [] : [state.selectedClip];
+      }
+
+      function bridgeSelectionSignature() {
+        return bridgeSelectionRefs().map((ref) => ref.track + ':' + ref.id).sort().join('|');
+      }
+
+      function bridgeClipPayload(clip) {
+        const payload = {
+          id: clip.id,
+          track: clip.track,
+          kind: typeof clip.kind === 'string' ? clip.kind : '',
+          name: String(clip.name || '').slice(0, 200),
+          start: roundSeconds(clip.start),
+          duration: roundSeconds(clip.duration),
+          sourceIn: roundSeconds(clip.sourceIn),
+          sourceDuration: roundSeconds(clip.sourceDuration),
+        };
+        if (typeof clip.assetId === 'string' && clip.assetId.length > 0) payload.assetId = clip.assetId;
+        if (typeof clip.generationId === 'string' && clip.generationId.length > 0) payload.generationId = clip.generationId;
+        return payload;
+      }
+
+      function bridgeSnapshotPayload(kind) {
+        const timeline = {};
+        let budget = TIMELINE_BRIDGE_MAX_CLIPS;
+        for (const track of TIMELINE_BRIDGE_TRACK_IDS) {
+          const slice = budget > 0 ? state.timeline[track].slice(0, budget) : [];
+          budget -= slice.length;
+          timeline[track] = slice.map(bridgeClipPayload);
+        }
+        return {
+          kind,
+          v: TIMELINE_BRIDGE_VERSION,
+          sessionId: activeSessionId,
+          projectId: scope.activeId,
+          projectName: String(state.project.name || '').slice(0, 200),
+          aspect: state.project.aspect,
+          revision: timelineRevision,
+          selectedClipIds: bridgeSelectionRefs().map((ref) => ref.id),
+          editing: timelineInteractions > 0,
+          timeline,
+        };
+      }
+
+      async function bridgeFetch(body) {
+        if (typeof fetch !== 'function') throw new Error('fetch-unavailable');
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        bridgeAbort = controller;
+        const timer = controller === null ? 0 : window.setTimeout(() => {
+          try { controller.abort(); } catch { /* Already aborted. */ }
+        }, TIMELINE_BRIDGE_TIMEOUT_MS);
+        try {
+          const response = await fetch(API_PATH, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-dsh-design': '1',
+              'x-dsh-design-bridge': '1',
+            },
+            credentials: 'same-origin',
+            body: JSON.stringify(body),
+            signal: controller === null ? undefined : controller.signal,
+          });
+          if (!response.ok) {
+            const error = new Error('bridge-http-' + response.status);
+            error.status = response.status;
+            throw error;
+          }
+          return await response.json();
+        } finally {
+          if (timer !== 0) window.clearTimeout(timer);
+          if (bridgeAbort === controller) bridgeAbort = null;
+        }
+      }
+
+      function scheduleBridgeTick(delay) {
+        if (disposed || bridgeDisabled || activeSessionId === null) return;
+        if (bridgeTimer !== 0) window.clearTimeout(bridgeTimer);
+        bridgeTimer = window.setTimeout(bridgeTick, delay);
+      }
+
+      function bridgeTick() {
+        bridgeTimer = 0;
+        if (disposed || bridgeDisabled || activeSessionId === null) return;
+        if (bridgeBusy) {
+          scheduleBridgeTick(TIMELINE_BRIDGE_POLL_MS);
+          return;
+        }
+        if (!scope.ready || scope.activeId === null) {
+          scheduleBridgeTick(TIMELINE_BRIDGE_POLL_MS);
+          return;
+        }
+        bridgeBusy = true;
+        const sessionId = activeSessionId;
+        const projectId = scope.activeId;
+        const revision = timelineRevision;
+        const selection = bridgeSelectionSignature();
+        const editing = timelineInteractions > 0;
+        const full = bridgePublishedRevision !== revision
+          || bridgePublishedSelection !== selection
+          || bridgePublishedProject !== projectId
+          || bridgePublishedEditing !== editing
+          || Date.now() - bridgeLastPublishAt >= TIMELINE_BRIDGE_HEARTBEAT_MS;
+        const body = full
+          ? bridgeSnapshotPayload('timeline/sync')
+          : { kind: 'timeline/sync', v: TIMELINE_BRIDGE_VERSION, sessionId };
+        bridgeFetch(body)
+          .then((payload) => {
+            if (disposed || activeSessionId !== sessionId) return;
+            bridgeFailures = 0;
+            if (full) {
+              bridgeLastPublishAt = Date.now();
+              bridgePublishedRevision = revision;
+              bridgePublishedSelection = selection;
+              bridgePublishedProject = projectId;
+              bridgePublishedEditing = editing;
+            }
+            const commands = Array.isArray(payload?.commands) ? payload.commands : [];
+            for (const command of commands) applyBridgeCommand(command);
+          })
+          .catch((error) => {
+            if (error?.status === 404 || error?.status === 405) {
+              bridgeDisabled = true;
+              console.warn('[deepseek-design] timeline bridge unavailable: the Host half does not expose it (update DeepSeek Design and reload). Conversation timeline editing is disabled.');
+              return;
+            }
+            bridgeFailures += 1;
+          })
+          .finally(() => {
+            bridgeBusy = false;
+            if (bridgeDisabled || disposed) return;
+            const delay = bridgeFailures > 0
+              ? Math.min(3000, TIMELINE_BRIDGE_POLL_MS * Math.pow(2, bridgeFailures))
+              : TIMELINE_BRIDGE_POLL_MS;
+            scheduleBridgeTick(delay);
+          });
+      }
+
+      function sendBridgeAck(commandId, ack) {
+        const body = {
+          ...bridgeSnapshotPayload('timeline/ack'),
+          commandId,
+          ok: ack.ok === true,
+          error: typeof ack.error === 'string' ? ack.error : '',
+          message: typeof ack.message === 'string' ? ack.message : '',
+          result: ack.result ?? {},
+        };
+        bridgeFetch(body).catch(() => {});
+      }
+
+      function applyBridgeCommand(command) {
+        if (command === null || typeof command !== 'object' || typeof command.id !== 'string' || command.id.length === 0) return;
+        const cached = bridgeAckCache.get(command.id);
+        if (cached !== undefined) {
+          sendBridgeAck(command.id, cached);
+          return;
+        }
+        if (bridgeAppliedCommands.has(command.id)) return;
+        let ack;
+        if (!scope.ready || scope.activeId === null) {
+          // The bridge must never apply an edit the save path would drop (BUG-18).
+          ack = { ok: false, error: 'The project is not loaded yet. Call action "describe" again in a moment.', message: '', result: null };
+        } else if (command.expectedProjectId !== undefined && command.expectedProjectId !== scope.activeId) {
+          ack = { ok: false, error: 'The active project changed since the edit was prepared. Call action "describe", then retry.', message: '', result: null };
+        } else if (command.expectedRevision !== undefined && command.expectedRevision !== timelineRevision) {
+          ack = {
+            ok: false,
+            error: 'The timeline changed in the workbench (revision ' + command.expectedRevision + ' is stale; it is now ' + timelineRevision + '). Call action "describe", then retry the edit.',
+            message: '',
+            result: null,
+          };
+        } else if (command.action === 'undo') {
+          ack = undo()
+            ? { ok: true, error: '', message: 'Undid one timeline step. Timeline revision ' + timelineRevision + '.', result: {} }
+            : { ok: false, error: 'There is nothing to undo.', message: '', result: null };
+        } else if (command.action === 'redo') {
+          ack = redo()
+            ? { ok: true, error: '', message: 'Redid one timeline step. Timeline revision ' + timelineRevision + '.', result: {} }
+            : { ok: false, error: 'There is nothing to redo.', message: '', result: null };
+        } else {
+          const result = applyTimelineOperations(command.operations);
+          ack = result.ok
+            ? { ok: true, error: '', message: result.message, result: { operations: result.receipts } }
+            : { ok: false, error: result.error, message: '', result: null };
+        }
+        bridgeAppliedCommands.add(command.id);
+        if (bridgeAppliedCommands.size > TIMELINE_BRIDGE_ACK_LIMIT) {
+          const oldest = bridgeAppliedCommands.values().next().value;
+          if (oldest !== undefined) bridgeAppliedCommands.delete(oldest);
+        }
+        if (bridgeAckCache.size >= TIMELINE_BRIDGE_ACK_LIMIT) {
+          const oldestAck = bridgeAckCache.keys().next().value;
+          if (oldestAck !== undefined) bridgeAckCache.delete(oldestAck);
+        }
+        bridgeAckCache.set(command.id, ack);
+        sendBridgeAck(command.id, ack);
+      }
+
+      function startTimelineBridge() {
+        stopTimelineBridge();
+        if (disposed || bridgeDisabled || activeSessionId === null) return;
+        // The bridge belongs to the real browser workbench; synthetic test
+        // documents never poll.
+        if (typeof document === 'undefined' || document === null || document.body === null || document.body === undefined) return;
+        if (typeof fetch !== 'function' || typeof AbortController !== 'function') return;
+        bridgeFailures = 0;
+        bridgePublishedRevision = -1;
+        bridgeLastPublishAt = 0;
+        bridgeAppliedCommands.clear();
+        bridgeAckCache.clear();
+        scheduleBridgeTick(120);
+      }
+
+      function stopTimelineBridge() {
+        if (bridgeTimer !== 0) {
+          window.clearTimeout(bridgeTimer);
+          bridgeTimer = 0;
+        }
+        if (bridgeAbort !== null) {
+          try { bridgeAbort.abort(); } catch { /* Already aborted. */ }
+          bridgeAbort = null;
+        }
+        bridgeBusy = false;
+      }
+
+      function beginTimelineInteraction() {
+        timelineInteractions += 1;
+      }
+
+      function endTimelineInteraction() {
+        timelineInteractions = Math.max(0, timelineInteractions - 1);
+      }
+
       async function init() {
         if (initialized || disposed) return;
         initialized = true;
@@ -7014,20 +7101,13 @@ window.__ModuleLoader__.load({
           flushSave();
         }
         disposed = true;
-        generationEpoch += 1;
         projectEpoch += 1;
         stopBackupTimer();
         stopSessionMedia();
+        stopTimelineBridge();
         stopWorkspaceWatch();
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
           window.removeEventListener('pagehide', flushOnPageHide);
-        }
-        if (generationController !== null) {
-          try {
-            generationController.abort();
-          } catch {
-            // Already settled.
-          }
         }
         window.clearTimeout(saveTimer);
         window.clearTimeout(toastTimer);
@@ -7035,8 +7115,6 @@ window.__ModuleLoader__.load({
           try { inboxChannel.close(); } catch { /* Already closed. */ }
           inboxChannel = null;
         }
-        if (modelRetryTimer !== 0) window.clearTimeout(modelRetryTimer);
-        if (skillRetryTimer !== 0) window.clearTimeout(skillRetryTimer);
         for (const url of ownedUrls) {
           try {
             URL.revokeObjectURL(url);
@@ -7058,8 +7136,6 @@ window.__ModuleLoader__.load({
         init,
         dispose,
         setActiveSession,
-        loadModels,
-        loadSkills,
         importFiles,
         fileForAsset,
         importConversationObject,
@@ -7067,9 +7143,6 @@ window.__ModuleLoader__.load({
         clearImportError,
         deleteAsset,
         deleteEntries,
-        selectModel,
-        selectReasoningEffort,
-        toggleSkill,
         selectAsset,
         setAssetSelection,
         clearSelectedAsset,
@@ -7101,9 +7174,10 @@ window.__ModuleLoader__.load({
         deleteClip,
         undo,
         redo,
-        sendPrompt,
-        stopGeneration,
-        useLocalSketchForMessage,
+        applyTimelineOperations,
+        beginTimelineInteraction,
+        endTimelineInteraction,
+        getTimelineRevision: () => timelineRevision,
         showToast,
       };
     }
@@ -8345,6 +8419,8 @@ window.__ModuleLoader__.load({
       t,
       state,
       canExport,
+      exportBlockedReason,
+      exportMissingMedia,
       onExport,
       onRenameProject,
       onLoadProject,
@@ -8451,9 +8527,11 @@ window.__ModuleLoader__.load({
           h('button', {
             type: 'button',
             className: 'dsd-topaction is-primary',
-            disabled: !canExport,
+            // Missing media keeps the button clickable so the localized reason
+            // can be shown instead of a silent dead control (BUG-20).
+            disabled: !canExport && !exportMissingMedia,
             'aria-label': t('actions.export'),
-            title: canExport ? t('actions.export') : t('export.noVideo'),
+            title: canExport ? t('actions.export') : exportBlockedReason || t('export.noVideo'),
             onClick: onExport,
           }, h(Icon, { name: 'download', size: 14 }), h('span', null, t('actions.export'))),
           h('div', { className: 'dsd-projectmenu', ref: projectMenuRef },
@@ -8870,6 +8948,17 @@ window.__ModuleLoader__.load({
           onSetSelection([], null);
         }
       };
+      const renderDeleteButton = (entry, label) => h('button', {
+        type: 'button',
+        className: 'dsd-asset-delete',
+        title: t('assets.delete'),
+        'aria-label': `${t('assets.delete')}: ${label}`,
+        onClick: (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          requestDeleteEntry(entry);
+        },
+      }, h(Icon, { name: 'trash', size: 12 }));
       return h(
         'aside',
         {
@@ -9013,17 +9102,7 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'dsd-asset-kind' },
                         h('span', null, `${generation.spec.scenes.length} ${t('assets.scenes')}`),
                         h('span', null, generation.source === 'local' ? t('chat.localSource') : 'AI')))),
-                    h('button', {
-                      type: 'button',
-                      className: 'dsd-asset-delete',
-                      title: t('assets.delete'),
-                      'aria-label': `${t('assets.delete')}: ${generation.title}`,
-                      onClick: (event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        requestDeleteEntry(entry);
-                      },
-                    }, h(Icon, { name: 'trash', size: 12 })));
+                    renderDeleteButton(entry, generation.title));
                 }
                 const asset = entry.asset;
                 const canDrag = asset.missing !== true;
@@ -9060,17 +9139,7 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'dsd-asset-kind' },
                       h('span', null, asset.kind === 'audio' ? t('media.audioRef') : asset.kind === 'image' ? t('media.imageRef') : t('media.videoRef')),
                       h('span', null, asset.missing ? t('assets.missing') : asset.source === 'conversation' ? t('assets.sourceConversation') : asset.source === 'export' ? t('assets.sourceExport') : '')))),
-                  h('button', {
-                    type: 'button',
-                    className: 'dsd-asset-delete',
-                    title: t('assets.delete'),
-                    'aria-label': `${t('assets.delete')}: ${asset.name}`,
-                    onClick: (event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      requestDeleteEntry(entry);
-                    },
-                  }, h(Icon, { name: 'trash', size: 12 })));
+                  renderDeleteButton(entry, asset.name));
 
               }))),
         marquee !== null
@@ -9445,120 +9514,6 @@ window.__ModuleLoader__.load({
     }
     // @@UI_MORE3
 
-    function ModelMenu({ t, state, onSelect, onSelectEffort, onClose, onRetry, returnFocusRef }) {
-      useFocusReturn(true, returnFocusRef);
-      const [pane, setPane] = useState('models');
-      const paneTouchedRef = useRef(false);
-      const modelListRef = useRef(null);
-      const effortListRef = useRef(null);
-      useEffect(() => {
-        if (!paneTouchedRef.current) {
-          paneTouchedRef.current = true;
-          return;
-        }
-        const list = pane === 'effort' ? effortListRef.current : modelListRef.current;
-        const target = list?.querySelector('button.is-current') ?? list?.querySelector('button');
-        if (target !== undefined && target !== null) target.focus({ preventScroll: true });
-      }, [pane]);
-      if (state.models.status === 'loading' || state.models.status === 'idle') {
-        return h('div', { className: 'dsd-popover dsd-models-popover', role: 'dialog', 'aria-label': t('chat.modelTitle') },
-          h('div', { className: 'dsd-popover-header' }, h('span', { className: 'dsd-popover-title' }, t('chat.modelTitle'))),
-          h('div', { className: 'dsd-models-state' }, h(Icon, { name: 'spinner', size: 13, className: 'dsd-spin' }), ` ${t('model.loading')}`));
-      }
-      if (state.models.status === 'error') {
-        return h('div', { className: 'dsd-popover dsd-models-popover', role: 'dialog', 'aria-label': t('chat.modelTitle') },
-          h('div', { className: 'dsd-popover-header' }, h('span', { className: 'dsd-popover-title' }, t('chat.modelTitle'))),
-          h('div', { className: 'dsd-models-state' }, state.models.error,
-            h('div', null, h('button', { type: 'button', className: 'dsd-softbtn', onClick: () => { onClose(); onRetry(); } }, t('actions.retry')))));
-      }
-      const byProvider = new Map();
-      for (const item of state.models.items) {
-        if (!byProvider.has(item.provider)) byProvider.set(item.provider, { name: item.providerName, items: [] });
-        byProvider.get(item.provider).items.push(item);
-      }
-      const providerRank = (providerId) => providerId === 'deepseek-account' ? 0 : providerId === 'deepseek-official' ? 1 : 2;
-      const groups = [...byProvider.keys()].sort((left, right) => providerRank(left) - providerRank(right));
-      const active = precedenceModel(state);
-      const activeItem = active === null
-        ? undefined
-        : state.models.items.find((item) => item.provider === active.provider && item.id === active.model);
-      const reasoning = activeItem?.reasoning ?? active?.reasoning ?? null;
-      const effortLabel = reasoning === null ? '' : reasoningEffortLabel(reasoning, active?.reasoningEffort, t);
-      const effortChoices = reasoning === null
-        ? []
-        : [
-          ...(reasoning.defaultEffort === undefined ? [{ id: undefined, key: 'default', label: t('model.default') }] : []),
-          ...reasoning.efforts.map((effort) => ({ id: effort.id, key: effort.id, label: effort.name })),
-        ];
-      if (pane === 'effort') {
-        return h('div', { className: 'dsd-popover dsd-models-popover', role: 'dialog', 'aria-label': t('model.reasoning') },
-          h('div', { className: 'dsd-popover-header' },
-            h('div', { className: 'dsd-models-head' },
-              h('button', {
-                type: 'button',
-                className: 'dsd-models-back',
-                'aria-label': t('model.back'),
-                onClick: () => setPane('models'),
-              }, h(Icon, { name: 'chevronLeft', size: 13 })),
-              h('span', { className: 'dsd-popover-title' }, t('model.reasoning'))),
-            h('span', { className: 'dsd-models-current' }, effortLabel)),
-          h('div', { className: 'dsd-models-list', ref: effortListRef, role: 'listbox', 'aria-label': t('model.reasoning') },
-            effortChoices.length === 0
-              ? h('div', { className: 'dsd-models-empty' }, t('model.default'))
-              : effortChoices.map((level) => {
-                const selected = level.id === normalizeReasoningEffort(reasoning, active?.reasoningEffort);
-                return h('button', {
-                  type: 'button',
-                  key: level.key,
-                  role: 'option',
-                  'aria-selected': selected,
-                  className: cx('dsd-menu-row', 'dsd-effort-row', selected && 'is-current'),
-                  title: level.label,
-                  onClick: () => onSelectEffort(level.id),
-                },
-                h('span', { className: 'dsd-menu-name' }, level.label),
-                selected ? h(Icon, { name: 'check', size: 13, className: 'dsd-menu-check' }) : null);
-              })));
-      }
-      return h('div', { className: 'dsd-popover dsd-models-popover', role: 'dialog', 'aria-label': t('chat.modelTitle') },
-        h('div', { className: 'dsd-popover-header' },
-          h('span', { className: 'dsd-popover-title' }, t('chat.modelTitle')),
-          reasoning === null
-            ? null
-            : h('button', {
-              type: 'button',
-              className: 'dsd-models-effortbtn',
-              'aria-label': `${t('model.reasoning')}: ${effortLabel}`,
-              title: `${t('model.reasoning')}: ${effortLabel}`,
-              onClick: () => setPane('effort'),
-            },
-            h('span', null, t('model.reasoning')),
-            h('span', { className: 'dsd-models-effortval' }, effortLabel),
-            h(Icon, { name: 'chevronRight', size: 10 }))),
-        h('div', { className: 'dsd-models-list', ref: modelListRef, role: 'listbox', 'aria-label': t('chat.modelTitle') },
-          groups.map((providerId) => {
-            const group = byProvider.get(providerId);
-            return h('div', { className: 'dsd-menu-group', key: providerId },
-              h('div', { className: 'dsd-menu-label' }, group.name),
-              group.items.map((item) => {
-                const selected = active?.provider === item.provider && active?.model === item.id;
-                return h('button', {
-                  type: 'button',
-                  key: `${item.provider}/${item.id}`,
-                  role: 'option',
-                  'aria-selected': selected,
-                  className: cx('dsd-menu-row', 'dsd-model-row', selected && 'is-current'),
-                  title: item.name,
-                  onClick: () => onSelect(item),
-                },
-                h('span', { className: 'dsd-menu-name' }, item.name),
-                selected ? h(Icon, { name: 'check', size: 13, className: 'dsd-menu-check' }) : null);
-              }));
-          })));
-    }
-
-
-
     function toolArgText(block, name) {
       try {
         const value = block?.args?.text(name);
@@ -9599,7 +9554,7 @@ window.__ModuleLoader__.load({
           height: 24,
           padding: '0 8px',
           borderRadius: 7,
-          border: '0.5px solid rgba(127, 127, 127, 0.28)',
+          border: '0.5px solid color-mix(in srgb, currentColor 28%, transparent)',
           background: 'transparent',
           color: 'inherit',
           font: 'inherit',
@@ -9816,9 +9771,9 @@ window.__ModuleLoader__.load({
       const progress = job?.progress ?? 0;
       const error = job?.error ?? '';
       const rowStyle = {
-        border: '1px solid rgba(127, 127, 127, 0.28)',
+        border: '1px solid color-mix(in srgb, currentColor 28%, transparent)',
         borderRadius: 10,
-        background: 'rgba(127, 127, 127, 0.08)',
+        background: 'color-mix(in srgb, currentColor 8%, transparent)',
         color: 'inherit',
         padding: '10px 12px',
         margin: '6px 0',
@@ -9831,7 +9786,7 @@ window.__ModuleLoader__.load({
       const metaStyle = { opacity: 0.68, fontSize: 11.5, lineHeight: 1.45 };
       const buttonStyle = {
         alignSelf: 'flex-start',
-        border: '1px solid rgba(127, 127, 127, 0.35)',
+        border: '1px solid color-mix(in srgb, currentColor 35%, transparent)',
         background: 'transparent',
         color: 'inherit',
         borderRadius: 7,
@@ -9840,7 +9795,7 @@ window.__ModuleLoader__.load({
         font: 'inherit',
         fontSize: 11.5,
       };
-      const progressStyle = { height: 5, borderRadius: 999, background: 'rgba(127,127,127,.22)', overflow: 'hidden' };
+      const progressStyle = { height: 5, borderRadius: 999, background: 'color-mix(in srgb, currentColor 22%, transparent)', overflow: 'hidden' };
       const progressFill = { height: '100%', width: `${Math.round(clamp(progress, 0, 1) * 100)}%`, background: 'currentColor', opacity: 0.65, transition: 'width 140ms linear' };
       const label = status === 'ready'
         ? t('tool.ready')
@@ -9866,6 +9821,40 @@ window.__ModuleLoader__.load({
           : phase !== 'preparing' && (status === 'error' || status === 'cancelled')
             ? h('button', { type: 'button', style: buttonStyle, onClick: retry }, t('tool.retry'))
             : null);
+    }
+
+    function TimelineToolRow({ phase, block, t: translate, ctx }) {
+      const t = useMemo(() => {
+        if (typeof translate === 'function') return translate;
+        try {
+          if (ctx?.locale !== undefined && typeof ctx.locale.bind === 'function') return ctx.locale.bind(NS);
+        } catch {
+          // Fall back to readable keys if the locale registry is unavailable.
+        }
+        return (key) => key;
+      }, [translate, ctx]);
+      const isError = block !== null && block !== undefined && block.isError === true;
+      const pending = phase !== 'result';
+      const resultText = toolResultText(block).trim();
+      const label = isError ? t('tool.timelineFailed') : pending ? t('tool.timelineEditing') : t('tool.timelineReady');
+      const rowStyle = {
+        border: '1px solid color-mix(in srgb, currentColor 28%, transparent)',
+        borderRadius: 10,
+        background: 'color-mix(in srgb, currentColor 8%, transparent)',
+        color: 'inherit',
+        padding: '10px 12px',
+        margin: '6px 0',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 7,
+        minWidth: 0,
+      };
+      return h('div', { style: rowStyle, 'data-tool': TIMELINE_TOOL_NAME, 'data-state': isError ? 'error' : pending ? 'pending' : 'applied' },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, fontWeight: 550 } },
+          h(Icon, { name: 'scissors', size: 14 }),
+          h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, t('tool.timelineTitle'))),
+        h('div', { style: { opacity: 0.68, fontSize: 11.5, lineHeight: 1.45, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } },
+          resultText.length > 0 ? resultText : label));
     }
 
     // @@UI_MORE4
@@ -9895,6 +9884,12 @@ window.__ModuleLoader__.load({
       const [marqueeRect, setMarqueeRect] = useState(null);
       const scrollRef = useRef(null);
       const contentRef = useRef(null);
+      const dragInteractionRef = useRef(false);
+      const endDragInteraction = () => {
+        if (!dragInteractionRef.current) return;
+        dragInteractionRef.current = false;
+        store.endTimelineInteraction();
+      };
       const generationsById = useMemo(() => new Map(state.generations.map((generation) => [generation.id, generation])), [state.generations]);
       const duration = timelineDuration(state.timeline);
       const viewDuration = Math.max(30, Math.ceil(duration / 5) * 5);
@@ -9954,6 +9949,10 @@ window.__ModuleLoader__.load({
         event.stopPropagation();
         onPause();
         onSelectClip({ track, id: clip.id });
+        if (!dragInteractionRef.current) {
+          dragInteractionRef.current = true;
+          store.beginTimelineInteraction();
+        }
         const lane = event.currentTarget.closest('.dsd-lane');
         const laneWidth = lane !== null ? lane.getBoundingClientRect().width : 1;
         const others = trackClips(state.timeline, track).filter((item) => item.id !== clip.id);
@@ -9985,6 +9984,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (clipDrag === null) return undefined;
         const cancelDrag = () => {
+          endDragInteraction();
           setClipDrag(null);
           setClipGhost(null);
         };
@@ -10007,6 +10007,7 @@ window.__ModuleLoader__.load({
               duration: visual.duration,
             });
           }
+          endDragInteraction();
           setClipDrag(null);
           setClipGhost(null);
         };
@@ -10015,6 +10016,7 @@ window.__ModuleLoader__.load({
         window.addEventListener('pointercancel', cancelDrag);
         window.addEventListener('blur', cancelDrag);
         return () => {
+          endDragInteraction();
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
           window.removeEventListener('pointercancel', cancelDrag);
@@ -10248,7 +10250,9 @@ window.__ModuleLoader__.load({
           key: clip.id,
           className: cx('dsd-clip', `dsd-clip-${track}`, `dsd-clip-${clip.kind === 'generation' ? 'video' : track}`, isSelected && 'is-selected', clipDrag?.original.id === clip.id && 'is-dragging'),
           style: { left: `${left}%`, width: `${Math.max(0.35, width)}%` },
-          role: 'button',
+          // A role=button container must not own focusable slider descendants;
+          // the clip is a labelled group whose trim handles are separate sliders.
+          role: 'group',
           tabIndex: 0,
           'data-clip-id': clip.id,
           'data-track': track,
@@ -10395,7 +10399,7 @@ window.__ModuleLoader__.load({
             disabled: selectedClipCount === 0,
             onClick: onDelete,
           }, h(Icon, { name: 'trash', size: 14 })),
-          h('span', { style: { width: 1, height: 14, background: 'rgba(255,255,255,.08)', margin: '0 2px' } }),
+          h('span', { style: { width: 1, height: 14, background: 'var(--dsd-divider)', margin: '0 2px' } }),
           h('button', {
             type: 'button',
             className: 'dsd-iconbtn',
@@ -10514,6 +10518,8 @@ window.__ModuleLoader__.load({
       if (runSeqRef.current === null) runSeqRef.current = createRunSequence();
       const duration = timelineDuration(state.timeline);
       const hasPicture = hasVideo(state.timeline);
+      const missingVideoMedia = missingTimelineVideoClips(state.timeline, state.assets);
+      const canExportMedia = missingVideoMedia.length === 0;
       const outputAspect = follow ? state.project.aspect : aspect;
       const dimensions = exportDimensions(outputAspect, tier);
       const hasAudio = useMemo(() => collectAudioClips(state.timeline, state.assets).length > 0, [state.timeline, state.assets]);
@@ -10583,6 +10589,12 @@ window.__ModuleLoader__.load({
           setError(t('export.noVideo'));
           return;
         }
+        if (!canExportMedia) {
+          // A missing media blob would record its full duration as black frames
+          // while reporting success; block it and name the reason (BUG-20).
+          setError(t('export.missingMedia'));
+          return;
+        }
         if (tooLarge) {
           setError(t('export.tooLarge'));
           return;
@@ -10628,6 +10640,7 @@ window.__ModuleLoader__.load({
         let sources = [];
         let recorder = null;
         let raf = 0;
+        let captureStream = null;
         let settleStart = null;
         cleanupRef.current = () => {
           cleanupExportVideoElements();
@@ -10640,6 +10653,17 @@ window.__ModuleLoader__.load({
           raf = 0;
           stopAudioSources(sources);
           sources = [];
+          // The canvas capture track keeps the recorder/stream object graph
+          // alive after recording stops; end it on completion and cancel
+          // (BUG-16). The audio tracks were added to this stream too.
+          if (captureStream !== null) {
+            try {
+              for (const track of captureStream.getTracks()) track.stop();
+            } catch {
+              // Tracks may already be ended.
+            }
+            captureStream = null;
+          }
           if (audioGain !== null) {
             try {
               audioGain.disconnect();
@@ -10703,6 +10727,7 @@ window.__ModuleLoader__.load({
             }
           }
           const stream = canvas.captureStream(fps);
+          captureStream = stream;
           if (audioDestination !== null) {
             for (const track of audioDestination.stream.getAudioTracks()) stream.addTrack(track);
           }
@@ -10874,7 +10899,7 @@ window.__ModuleLoader__.load({
               h('span', null, ASPECT_BY_ID.get(outputAspect)?.label ?? outputAspect),
               h('span', null, `${dimensions.width}×${dimensions.height}`))),
           h('span', { className: 'dsd-export-badge' }, formatLabel)),
-        hasPicture && mime.length > 0
+        hasPicture && mime.length > 0 && canExportMedia
           ? h(React.Fragment, null,
             h('div', { className: 'dsd-optiongroup' },
               h('div', { className: 'dsd-optionlabel' }, t('export.resolution'), h('span', null, 'MP4 / WebM')),
@@ -10921,7 +10946,7 @@ window.__ModuleLoader__.load({
           )
           : h('div', { className: 'dsd-export-error' },
             h(Icon, { name: 'alert', size: 13 }),
-            h('span', null, !hasPicture ? t('export.noVideo') : t('export.unsupported'))),
+            h('span', null, !hasPicture ? t('export.noVideo') : !canExportMedia ? t('export.missingMedia') : t('export.unsupported'))),
         tooLarge && hasPicture ? h('div', { className: 'dsd-export-warning' }, t('export.tooLarge')) : null,
         busy ? h('div', { className: 'dsd-progress' },
           h('div', { className: 'dsd-progress-head' },
@@ -10946,7 +10971,7 @@ window.__ModuleLoader__.load({
             : h('button', {
               type: 'button',
               className: 'dsd-primary',
-              disabled: !hasPicture || duration <= 0.05 || mime.length === 0 || tooLarge,
+              disabled: !hasPicture || duration <= 0.05 || mime.length === 0 || tooLarge || !canExportMedia,
               onClick: startExport,
             }, h(Icon, { name: 'download', size: 13 }), result === null ? t('export.start') : t('export.retry'))))));
     }
@@ -10980,9 +11005,15 @@ window.__ModuleLoader__.load({
       const rootRef = useRef(null);
       const chatPanelRef = useRef(null);
       const previousFocusRef = useRef(null);
+      const focusableInRoot = useCallback(() => {
+        const root = rootRef.current;
+        if (root === null) return [];
+        return [...root.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')]
+          .filter((element) => element.offsetParent !== null || element === document.activeElement);
+      }, []);
       // The workbench is a full-main modal surface: contain focus inside it,
-      // mark the covered app inert, and return focus to the invoking control on
-      // close (U-03).
+      // move initial focus into the dialog, mark the covered app inert, and
+      // return focus to the invoking control on close (U-03, BUG-10).
       useEffect(() => {
         previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         const appRoot = typeof document === 'undefined' ? null : document.getElementById('root');
@@ -10990,6 +11021,13 @@ window.__ModuleLoader__.load({
         if (appRoot !== null) {
           appRoot.setAttribute('inert', '');
           appRoot.setAttribute('aria-hidden', 'true');
+        }
+        const dialogRoot = rootRef.current;
+        if (dialogRoot !== null) {
+          // Focus the dialog surface itself: the screen reader announces the
+          // named modal and keyboard shortcuts keep working, without landing
+          // focus in the project-name field (BUG-10).
+          try { dialogRoot.focus({ preventScroll: true }); } catch { /* Focus is best effort. */ }
         }
         return () => {
           if (appRoot !== null) {
@@ -11002,12 +11040,6 @@ window.__ModuleLoader__.load({
             try { previousFocus.focus({ preventScroll: true }); } catch { /* Focus is best effort. */ }
           }
         };
-      }, []);
-      const focusableInRoot = useCallback(() => {
-        const root = rootRef.current;
-        if (root === null) return [];
-        return [...root.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')]
-          .filter((element) => element.offsetParent !== null || element === document.activeElement);
       }, []);
       const fileInputRef = useRef(null);
       const projectInputRef = useRef(null);
@@ -11137,7 +11169,10 @@ window.__ModuleLoader__.load({
       const canPlay = previewMode === 'timeline'
         ? timelineClips.length > 0 && activeDuration > 0
         : selectedGeneration !== null && activeDuration > 0;
-      const canExport = hasPicture && timelineDur > 0.05;
+      const missingVideoMedia = missingTimelineVideoClips(state.timeline, state.assets);
+      const canExport = hasPicture && timelineDur > 0.05 && missingVideoMedia.length === 0;
+      const exportMissingMedia = missingVideoMedia.length > 0;
+      const exportBlockedReason = exportMissingMedia ? t('export.missingMedia') : t('export.noVideo');
       const assetsById = useMemo(() => new Map(state.assets.map((asset) => [asset.id, asset])), [state.assets]);
       useEffect(() => {
         if (modeRef.current === previewMode) return;
@@ -11661,8 +11696,12 @@ window.__ModuleLoader__.load({
         setPlaying(false);
         if (store.splitClip(selected.id, selected.track, positionsRef.current.timeline)) {
           setPreviewMode('timeline');
+        } else {
+          // The playhead must be inside the selected clip (with the minimum clip
+          // length on both sides); a silent no-op looks broken (BUG-08).
+          store.showToast(t('timeline.splitOutside'), 'error');
         }
-      }, [state.selectedClip, store]);
+      }, [state.selectedClip, store, t]);
       const handleDelete = useCallback(() => {
         const selected = state.selectedClips ?? (state.selectedClip === null ? [] : [state.selectedClip]);
         if (selected.length === 0) return;
@@ -11679,10 +11718,15 @@ window.__ModuleLoader__.load({
       }, [store]);
       const closeExport = useCallback(() => setExportOpen(false), []);
       const openExport = useCallback(() => {
+        if (missingVideoMedia.length > 0) {
+          // Blocking export is only useful when the user learns why (BUG-20).
+          store.showToast(t('export.missingMedia'), 'error');
+          return;
+        }
         if (!canExport) return;
         setPlaying(false);
         setExportOpen(true);
-      }, [canExport]);
+      }, [canExport, missingVideoMedia.length, store, t]);
       const toggleMute = useCallback(() => setMuted((value) => !value), []);
       const changeVolume = useCallback((value) => {
         setVolume(clamp(value, 0, 1));
@@ -11755,7 +11799,8 @@ window.__ModuleLoader__.load({
           if ((target.closest('.dsd-assets') !== null || target.closest('.dsd-chatpanel') !== null)
             && (event.key === 'Delete' || event.key === 'Backspace'
               || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a'))) return;
-          const interactive = target.closest('button, a, [role="button"], input, textarea, select, [contenteditable="true"], [role="textbox"], [role="separator"], [tabindex]') !== null;
+          const interactive = target !== root
+            && target.closest('button, a, [role="button"], input, textarea, select, [contenteditable="true"], [role="textbox"], [role="separator"], [tabindex]') !== null;
           const onClip = target.closest('.dsd-clip') !== null;
           const command = event.metaKey || event.ctrlKey;
           if (command && event.key.toLowerCase() === 'a') {
@@ -11809,6 +11854,7 @@ window.__ModuleLoader__.load({
         ref: rootRef,
         role: 'dialog',
         'aria-modal': 'true',
+        tabIndex: -1,
         'aria-label': t('panel.label'),
         className: cx('dsd-root', 'dsd-overlay', expanded && 'dsd-focus', showAssets && 'dsd-assets-open', showChat && 'dsd-chat-open'),
       },
@@ -11822,6 +11868,8 @@ window.__ModuleLoader__.load({
         t,
         state,
         canExport,
+        exportBlockedReason,
+        exportMissingMedia,
         onExport: openExport,
         onRenameProject: (name) => store.setProjectName(name),
         onLoadProject: requestProjectLoad,
@@ -12019,6 +12067,11 @@ window.__ModuleLoader__.load({
         key: EXPORT_VIDEO_TOOL,
         locale: NS,
       }, (props) => h(ExportVideoToolRow, { ...props, ctx })));
+      ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
+        name: 'tool.call.toolview',
+        key: TIMELINE_TOOL_NAME,
+        locale: NS,
+      }, (props) => h(TimelineToolRow, { ...props, ctx })));
 
       ctx.slots.inject('main', () => ctx.slots.register({
         name: 'main',
