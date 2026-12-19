@@ -18,9 +18,9 @@ DeepSeekDesign is an unofficial plugin developed and maintained independently by
 
 ## Installation
 
-1. Download `deepseek-design-1.1.0.tgz` from the GitHub release.
+1. Download the [`deepseek-design-1.1.0.tgz` installer](https://github.com/utiwaaaaaien/DeepSeekDesign/releases/download/v1.1.0/deepseek-design-1.1.0.tgz) and leave it compressed. The release also includes a source ZIP and a `SHA256SUMS.txt` file for verifying the installer.
 2. In Harness, open **Plugins → Add plugin**, select the third-party installation option, and enter the absolute path to the file.
-3. Enable the plugin and open **DeepSeekDesign** from the sidebar or the conversation header.
+3. Enable the plugin and open **DeepSeek Design** from the sidebar or the conversation header.
 
 You can also install it into the Web profile from the CLI.
 

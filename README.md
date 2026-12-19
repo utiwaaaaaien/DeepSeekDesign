@@ -18,9 +18,9 @@ DeepSeekDesign 是一个为 DeepSeek Harness 制作的代码动画工作台。�
 
 ## 安装
 
-1. 从 GitHub Release 下载 `deepseek-design-1.1.0.tgz`。
+1. 下载插件安装包 [`deepseek-design-1.1.0.tgz`](https://github.com/utiwaaaaaien/DeepSeekDesign/releases/download/v1.1.0/deepseek-design-1.1.0.tgz)，保留原文件，无需解压。发布页另有源码 ZIP 和用于核对安装包的 `SHA256SUMS.txt`。
 2. 在 Harness 的「插件 → 添加插件」中选择安装第三方插件，输入该文件的绝对路径并完成安装。
-3. 启用插件后，从侧栏或会话标题栏点击 **DeepSeekDesign** 打开工作台。
+3. 启用插件后，在侧栏或会话标题栏点击 **DeepSeek Design** 打开工作台。
 
 CLI 用户也可以安装到 Web profile：
 
